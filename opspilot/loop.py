@@ -1,0 +1,193 @@
+"""Core Gemini agent loop for the OpsPilot harness."""
+
+import json
+import re
+import subprocess
+from pathlib import Path
+from google import genai
+from google.genai import types
+import jsonschema
+from .budget import cost_of
+from .config import (
+    MAX_OUTPUT_TOKENS,
+    MAX_TOOL_CALLS_PER_TURN,
+    MODEL,
+    SESSION_CAP_USD,
+    THINKING_LEVEL,
+    TURN_CAP_USD,
+)
+from .tools import DISPATCH, GEMINI_TOOLS, SCHEMA_BY_NAME, ToolError
+
+SYSTEM = Path(__file__).with_name("prompts").joinpath("system.md").read_text(encoding="utf-8")
+
+_STOP_FINISH_REASONS = {
+    "MAX_TOKENS",
+    "SAFETY",
+    "RECITATION",
+    "BLOCKLIST",
+    "PROHIBITED_CONTENT",
+    "SPII",
+    "MODEL_ARMOR",
+    "MALFORMED_FUNCTION_CALL",
+    "UNEXPECTED_TOOL_CALL",
+    "TOO_MANY_TOOL_CALLS",
+    "MISSING_THOUGHT_SIGNATURE",
+    "MALFORMED_RESPONSE",
+}
+
+_client = None
+
+
+def get_client() -> genai.Client:
+    """Create the Gemini API client on first use (reads GEMINI_API_KEY / GOOGLE_API_KEY)."""
+    global _client
+    if _client is None:
+        _client = genai.Client()
+    return _client
+
+
+def _add_user_parts(session, parts: list[types.Part]) -> None:
+    """Append user parts; merge into the last Content if it is already a user turn."""
+    if session.messages and session.messages[-1].role == "user":
+        session.messages[-1].parts.extend(parts)
+    else:
+        session.messages.append(types.Content(role="user", parts=parts))
+
+
+def _append_model_part(parts: list[types.Part], part: types.Part) -> None:
+    """Accumulate stream parts while preserving thought_signature and function_call parts."""
+    is_plain_text = (
+        part.text is not None
+        and not part.thought
+        and not part.thought_signature
+        and not part.function_call
+    )
+    if (
+        is_plain_text
+        and parts
+        and parts[-1].text is not None
+        and not parts[-1].thought
+        and not parts[-1].thought_signature
+        and not parts[-1].function_call
+    ):
+        parts[-1] = types.Part.from_text(text=parts[-1].text + part.text)
+    else:
+        parts.append(part)
+
+
+def run_tool(session, fc) -> types.Part:
+    """Run one tool call, always returning a FunctionResponse Part (errors included)."""
+    is_error = False
+    try:
+        args = fc.args if isinstance(fc.args, dict) else json.loads(fc.args or "{}")
+        jsonschema.validate(args, SCHEMA_BY_NAME[fc.name])
+        output = DISPATCH[fc.name](session, **args)
+        payload = {"result": output}
+    except (
+        ToolError,
+        jsonschema.ValidationError,
+        json.JSONDecodeError,
+        KeyError,
+        TypeError,
+        OSError,
+        subprocess.TimeoutExpired,
+        re.error,
+    ) as e:
+        is_error = True
+        output = f"{type(e).__name__}: {e}"
+        payload = {"error": output}
+
+    session.audit("tool", name=fc.name, input=fc.args, is_error=is_error, chars=len(output))
+    return types.Part(
+        function_response=types.FunctionResponse(
+            id=getattr(fc, "id", None),
+            name=fc.name,
+            response=payload,
+        )
+    )
+
+
+def run_turn(session, user_text: str) -> str:
+    """One turn: loop until Gemini stops calling tools, or a guardrail stops it."""
+    parts = [types.Part.from_text(text=n) for n in session.pending_notes]
+    parts.append(types.Part.from_text(text=user_text))
+    session.pending_notes.clear()
+    _add_user_parts(session, parts)
+
+    turn_cost, tool_calls = 0.0, 0
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM,
+        tools=GEMINI_TOOLS,
+        max_output_tokens=MAX_OUTPUT_TOKENS,
+        thinking_config=types.ThinkingConfig(thinking_level=THINKING_LEVEL),
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+    )
+
+    while True:
+        if turn_cost >= TURN_CAP_USD or session.spent_usd >= SESSION_CAP_USD:
+            return _stop(session, "budget_exceeded", turn_cost)
+
+        model_parts: list[types.Part] = []
+        finish_reason = None
+        usage_metadata = None
+
+        for chunk in get_client().models.generate_content_stream(
+            model=MODEL,
+            contents=session.messages,
+            config=config,
+        ):
+            if chunk.usage_metadata:
+                usage_metadata = chunk.usage_metadata
+            if chunk.candidates:
+                cand = chunk.candidates[0]
+                if cand.finish_reason:
+                    finish_reason = cand.finish_reason
+                if cand.content and cand.content.parts:
+                    for part in cand.content.parts:
+                        if part.text and not part.thought:
+                            print(part.text, end="", flush=True)
+                        _append_model_part(model_parts, part)
+
+        cost = cost_of(usage_metadata)
+        turn_cost += cost
+        session.spent_usd += cost
+        finish_name = getattr(finish_reason, "name", str(finish_reason or "STOP"))
+        session.audit(
+            "model",
+            stop=finish_name,
+            cost=cost,
+            usage=usage_metadata.model_dump(mode="json", exclude_none=True) if usage_metadata else None,
+        )
+
+        # Append the FULL model Content (including thought_signature parts) unchanged.
+        if model_parts:
+            session.messages.append(types.Content(role="model", parts=model_parts))
+
+        if finish_name in _STOP_FINISH_REASONS:
+            return _stop(session, finish_name.lower(), turn_cost)
+
+        calls = [p.function_call for p in model_parts if p.function_call]
+        if not calls:
+            return f"\n[turn done: ${turn_cost:.2f}, session ${session.spent_usd:.2f}]"
+
+        # Run ALL calls, return ALL FunctionResponse parts in ONE user Content.
+        tool_calls += len(calls)
+        results = [run_tool(session, fc) for fc in calls]
+        for fc in calls:
+            print(f"\n  [{fc.name}] {str(fc.args)[:100]}")
+        session.messages.append(types.Content(role="user", parts=results))
+
+        if tool_calls >= MAX_TOOL_CALLS_PER_TURN:
+            return _stop(session, "tool_call_limit", turn_cost)
+
+
+def _stop(session, reason: str, turn_cost: float) -> str:
+    pending = [c.id for c in session.changes.values() if c.status == "pending"]
+    session.pending_notes.append(
+        f"[harness] The previous turn was stopped ({reason}). Proposals kept: {pending}. "
+        "Continue from where you left off if asked."
+    )
+    return (
+        f"\n[turn stopped: {reason}. ${turn_cost:.2f} this turn. "
+        f"Pending changes kept: {pending or 'none'}]"
+    )
