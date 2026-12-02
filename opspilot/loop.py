@@ -17,6 +17,7 @@ from .config import (
     TURN_CAP_USD,
 )
 from .tools import DISPATCH, GEMINI_TOOLS, SCHEMA_BY_NAME, ToolError
+from .ui import TerminalUI
 
 SYSTEM = Path(__file__).with_name("prompts").joinpath("system.md").read_text(encoding="utf-8")
 
@@ -107,8 +108,22 @@ def run_tool(session, fc) -> types.Part:
     )
 
 
-def run_turn(session, user_text: str) -> str:
+def _parse_args(raw_args) -> dict:
+    """Safely extract tool call arguments as a dict for UI display."""
+    if isinstance(raw_args, dict):
+        return raw_args
+    try:
+        parsed = json.loads(raw_args or "{}")
+        return parsed if isinstance(parsed, dict) else {}
+    except (json.JSONDecodeError, TypeError):
+        return {}
+
+
+def run_turn(session, user_text: str, ui: TerminalUI | None = None) -> str:
     """One turn: loop until Gemini stops calling tools, or a guardrail stops it."""
+    ui = ui or TerminalUI()
+    ui.start_turn()
+
     parts = [types.Part.from_text(text=n) for n in session.pending_notes]
     parts.append(types.Part.from_text(text=user_text))
     session.pending_notes.clear()
@@ -125,28 +140,40 @@ def run_turn(session, user_text: str) -> str:
 
     while True:
         if turn_cost >= TURN_CAP_USD or session.spent_usd >= SESSION_CAP_USD:
-            return _stop(session, "budget_exceeded", turn_cost)
+            return _stop(session, "budget_exceeded", turn_cost, ui)
 
         model_parts: list[types.Part] = []
         finish_reason = None
         usage_metadata = None
 
-        for chunk in get_client().models.generate_content_stream(
-            model=MODEL,
-            contents=session.messages,
-            config=config,
-        ):
-            if chunk.usage_metadata:
-                usage_metadata = chunk.usage_metadata
-            if chunk.candidates:
-                cand = chunk.candidates[0]
-                if cand.finish_reason:
-                    finish_reason = cand.finish_reason
-                if cand.content and cand.content.parts:
-                    for part in cand.content.parts:
-                        if part.text and not part.thought:
-                            print(part.text, end="", flush=True)
-                        _append_model_part(model_parts, part)
+        status = ui.thinking("Thinking...")
+        status.start()
+        thinking_active = True
+        stream = ui.response_stream()
+        try:
+            for chunk in get_client().models.generate_content_stream(
+                model=MODEL,
+                contents=session.messages,
+                config=config,
+            ):
+                if chunk.usage_metadata:
+                    usage_metadata = chunk.usage_metadata
+                if chunk.candidates:
+                    cand = chunk.candidates[0]
+                    if cand.finish_reason:
+                        finish_reason = cand.finish_reason
+                    if cand.content and cand.content.parts:
+                        for part in cand.content.parts:
+                            if part.text and not part.thought:
+                                if thinking_active:
+                                    status.stop()
+                                    thinking_active = False
+                                stream.append(part.text)
+                            _append_model_part(model_parts, part)
+        finally:
+            if thinking_active:
+                status.stop()
+            stream.finish()
 
         cost = cost_of(usage_metadata)
         turn_cost += cost
@@ -164,30 +191,37 @@ def run_turn(session, user_text: str) -> str:
             session.messages.append(types.Content(role="model", parts=model_parts))
 
         if finish_name in _STOP_FINISH_REASONS:
-            return _stop(session, finish_name.lower(), turn_cost)
+            return _stop(session, finish_name.lower(), turn_cost, ui)
 
         calls = [p.function_call for p in model_parts if p.function_call]
         if not calls:
-            return f"\n[turn done: ${turn_cost:.2f}, session ${session.spent_usd:.2f}]"
+            pending = [c.id for c in session.changes.values() if c.status == "pending"]
+            ui.turn_footer(turn_cost, session.spent_usd, pending)
+            return f"turn done: ${turn_cost:.4f}, session ${session.spent_usd:.4f}"
 
         # Run ALL calls, return ALL FunctionResponse parts in ONE user Content.
         tool_calls += len(calls)
-        results = [run_tool(session, fc) for fc in calls]
+        results = []
         for fc in calls:
-            print(f"\n  [{fc.name}] {str(fc.args)[:100]}")
+            with ui.thinking(f"Running {fc.name}..."):
+                res = run_tool(session, fc)
+            results.append(res)
+            ui.tool_call(fc.name, _parse_args(fc.args), res.function_response.response)
         session.messages.append(types.Content(role="user", parts=results))
 
         if tool_calls >= MAX_TOOL_CALLS_PER_TURN:
-            return _stop(session, "tool_call_limit", turn_cost)
+            return _stop(session, "tool_call_limit", turn_cost, ui)
 
 
-def _stop(session, reason: str, turn_cost: float) -> str:
+def _stop(session, reason: str, turn_cost: float, ui: TerminalUI | None = None) -> str:
     pending = [c.id for c in session.changes.values() if c.status == "pending"]
     session.pending_notes.append(
         f"[harness] The previous turn was stopped ({reason}). Proposals kept: {pending}. "
         "Continue from where you left off if asked."
     )
+    if ui is not None:
+        ui.turn_footer(turn_cost, session.spent_usd, pending, stopped_reason=reason)
     return (
-        f"\n[turn stopped: {reason}. ${turn_cost:.2f} this turn. "
-        f"Pending changes kept: {pending or 'none'}]"
+        f"turn stopped: {reason}. ${turn_cost:.4f} this turn. "
+        f"Pending changes kept: {pending or 'none'}"
     )
