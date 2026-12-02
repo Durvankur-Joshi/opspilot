@@ -130,6 +130,7 @@ def run_turn(session, user_text: str, ui: TerminalUI | None = None) -> str:
     _add_user_parts(session, parts)
 
     turn_cost, tool_calls = 0.0, 0
+    session.audit("turn", user_chars=len(user_text))
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM,
         tools=GEMINI_TOOLS,
@@ -186,15 +187,19 @@ def run_turn(session, user_text: str, ui: TerminalUI | None = None) -> str:
             usage=usage_metadata.model_dump(mode="json", exclude_none=True) if usage_metadata else None,
         )
 
+        if finish_name in _STOP_FINISH_REASONS:
+            safe_parts = [p for p in model_parts if not p.function_call]
+            if safe_parts:
+                session.messages.append(types.Content(role="model", parts=safe_parts))
+            return _stop(session, finish_name.lower(), turn_cost, ui)
+
         # Append the FULL model Content (including thought_signature parts) unchanged.
         if model_parts:
             session.messages.append(types.Content(role="model", parts=model_parts))
 
-        if finish_name in _STOP_FINISH_REASONS:
-            return _stop(session, finish_name.lower(), turn_cost, ui)
-
         calls = [p.function_call for p in model_parts if p.function_call]
         if not calls:
+            session.save()
             pending = [c.id for c in session.changes.values() if c.status == "pending"]
             ui.turn_footer(turn_cost, session.spent_usd, pending)
             return f"turn done: ${turn_cost:.4f}, session ${session.spent_usd:.4f}"
@@ -219,6 +224,7 @@ def _stop(session, reason: str, turn_cost: float, ui: TerminalUI | None = None) 
         f"[harness] The previous turn was stopped ({reason}). Proposals kept: {pending}. "
         "Continue from where you left off if asked."
     )
+    session.save()
     if ui is not None:
         ui.turn_footer(turn_cost, session.spent_usd, pending, stopped_reason=reason)
     return (

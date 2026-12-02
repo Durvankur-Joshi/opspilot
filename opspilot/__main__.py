@@ -1,6 +1,7 @@
 """CLI entry point for the OpsPilot agent."""
 
 import argparse
+import json
 import time
 from pathlib import Path
 from .loop import run_turn
@@ -9,22 +10,49 @@ from .tools import apply_change, reject_change
 from .ui import TerminalUI
 
 
+def _load_for_cli(session_id: str, ui: TerminalUI) -> Session | None:
+    """Load a saved session and verify its workspace directory still exists."""
+    try:
+        loaded = Session.load(session_id)
+    except (FileNotFoundError, KeyError, ValueError, json.JSONDecodeError) as e:
+        ui.show_error(f"Could not load session '{session_id}': {e}")
+        return None
+    if not loaded.workspace.is_dir():
+        ui.show_error(f"Workspace folder no longer exists: {loaded.workspace}")
+        return None
+    return loaded
+
+
 def main() -> None:
     """Run the interactive OpsPilot CLI session."""
     parser = argparse.ArgumentParser(prog="opspilot", description="OpsPilot agent CLI")
-    parser.add_argument("action", nargs="?", choices=["start"], default="start")
-    parser.add_argument("--workspace", required=True, help="Path to target workspace")
+    parser.add_argument("action", nargs="?", choices=["start", "resume"], default="start")
+    parser.add_argument("session_id", nargs="?", default=None, help="Session ID to resume")
+    parser.add_argument("--workspace", default=None, help="Path to target workspace (required for start)")
     parser.add_argument("--title", default="", help="Optional session title")
     ns = parser.parse_args()
 
     ui = TerminalUI()
-    ws = Path(ns.workspace).resolve()
-    if not ws.is_dir():
-        ui.show_error(f"workspace not found or not a folder: {ws}")
-        raise SystemExit(1)
-
-    s = Session(id=time.strftime("s_%Y%m%d_%H%M%S"), workspace=ws, title=ns.title)
-    ui.banner(s)
+    if ns.action == "resume":
+        if not ns.session_id:
+            parser.error("session_id is required for 'resume'")
+        if ns.workspace is not None:
+            parser.error("--workspace is not used with 'resume'; workspace is loaded from meta.json")
+        s = _load_for_cli(ns.session_id, ui)
+        if s is None:
+            raise SystemExit(1)
+        ui.banner(s, resumed=True)
+    else:
+        if ns.session_id is not None:
+            parser.error(f"unexpected argument for 'start': {ns.session_id}")
+        if not ns.workspace:
+            parser.error("--workspace is required for 'start'")
+        ws = Path(ns.workspace).resolve()
+        if not ws.is_dir():
+            ui.show_error(f"workspace not found or not a folder: {ws}")
+            raise SystemExit(1)
+        s = Session(id=time.strftime("s_%Y%m%d_%H%M%S"), workspace=ws, title=ns.title)
+        ui.banner(s)
 
     while True:
         try:
@@ -36,7 +64,8 @@ def main() -> None:
             continue
         cmd, *args = line.split()
         if cmd == "/end":
-            ui.show_info("Session ended.")
+            summary_path = s.end()
+            ui.show_info(f"Session ended. Summary written to {summary_path}")
             break
         elif cmd == "/help":
             ui.show_help()
@@ -58,6 +87,7 @@ def main() -> None:
                 msg = apply_change(s, cid)
                 ui.show_review_result(msg)
                 s.pending_notes.append(f"[review] {msg}")
+            s.save_state()
         elif cmd == "/reject":
             if not args:
                 ui.show_error("usage: /reject <id> [reason]")
@@ -66,8 +96,17 @@ def main() -> None:
             msg = reject_change(s, cid, reason)
             ui.show_review_result(msg)
             s.pending_notes.append(f"[review] {msg}: {reason}")
+            s.save_state()
         elif cmd == "/cost":
             ui.show_cost(s)
+        elif cmd == "/resume":
+            if len(args) != 1:
+                ui.show_error("usage: /resume <session_id>")
+                continue
+            loaded = _load_for_cli(args[0], ui)
+            if loaded is not None:
+                s = loaded
+                ui.banner(s, resumed=True)
         else:
             run_turn(s, line, ui=ui)
 

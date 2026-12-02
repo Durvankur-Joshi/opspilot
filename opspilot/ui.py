@@ -140,7 +140,7 @@ class TerminalUI:
         self.console = console or Console()
         self._tools_header_shown = False
 
-    def banner(self, session) -> None:
+    def banner(self, session, resumed: bool = False) -> None:
         """Display the session metadata and command summary banner."""
         grid = Table.grid(padding=(0, 2))
         grid.add_column(style="bold dim")
@@ -150,12 +150,22 @@ class TerminalUI:
         if session.title:
             grid.add_row("Title", escape(session.title))
         grid.add_row("Model", escape(MODEL))
+        if resumed:
+            pending_count = sum(1 for c in session.changes.values() if c.status == "pending")
+            status_suffix = " · ended" if getattr(session, "status", "active") == "ended" else ""
+            grid.add_row(
+                "Restored",
+                f"{len(session.messages)} messages · {len(session.changes)} changes "
+                f"({pending_count} pending) · {_fmt_usd(session.spent_usd)} spent{status_suffix}",
+            )
         grid.add_row(
             "Commands",
-            "[cyan]/changes[/]  [cyan]/accept[/]  [cyan]/reject[/]  [cyan]/cost[/]  [cyan]/help[/]  [cyan]/end[/]",
+            "[cyan]/changes[/]  [cyan]/accept[/]  [cyan]/reject[/]  [cyan]/cost[/]  "
+            "[cyan]/resume[/]  [cyan]/help[/]  [cyan]/end[/]",
         )
+        title = "[bold cyan]OpsPilot[/] [dim](resumed)[/]" if resumed else "[bold cyan]OpsPilot[/]"
         self.console.print(
-            Panel(grid, title="[bold cyan]OpsPilot[/]", title_align="left", border_style="cyan")
+            Panel(grid, title=title, title_align="left", border_style="cyan")
         )
 
     def prompt(self) -> str:
@@ -179,8 +189,9 @@ class TerminalUI:
         table.add_row(escape("/accept <ids...|all>"), "Apply pending proposed changes")
         table.add_row(escape("/reject <id> [reason]"), "Reject a pending change with an optional reason")
         table.add_row("/cost", "Show session spend and caps")
+        table.add_row(escape("/resume <id>"), "Load and switch to a saved session")
         table.add_row("/help", "Show this command reference")
-        table.add_row("/end", "End the current session")
+        table.add_row("/end", "End the session and write summary.md")
         self.console.print(
             Panel(table, title="[bold cyan]Commands[/]", title_align="left", border_style="cyan")
         )
