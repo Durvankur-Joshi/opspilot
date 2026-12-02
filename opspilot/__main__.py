@@ -21,6 +21,9 @@ def main() -> None:
     ns = parser.parse_args()
 
     ws = Path(ns.workspace).resolve()
+    if not ws.is_dir():
+        con.print(f"[red]workspace not found or not a folder: {ws}[/]")
+        raise SystemExit(1)
     s = Session(id=time.strftime("s_%Y%m%d_%H%M%S"), workspace=ws, title=ns.title)
     con.print(f"session {s.id} on {ws}")
 

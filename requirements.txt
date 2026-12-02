@@ -1,6 +1,4 @@
 google-genai>=1.0
 jsonschema>=4
 rich>=13
-# phase 3
-# fastapi
-# uvicorn[standard]
+
