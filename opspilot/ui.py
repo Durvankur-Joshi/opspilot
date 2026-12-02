@@ -161,7 +161,7 @@ class TerminalUI:
         grid.add_row(
             "Commands",
             "[cyan]/changes[/]  [cyan]/accept[/]  [cyan]/reject[/]  [cyan]/cost[/]  "
-            "[cyan]/resume[/]  [cyan]/help[/]  [cyan]/end[/]",
+            "[cyan]/sessions[/]  [cyan]/resume[/]  [cyan]/help[/]  [cyan]/end[/]",
         )
         title = "[bold cyan]OpsPilot[/] [dim](resumed)[/]" if resumed else "[bold cyan]OpsPilot[/]"
         self.console.print(
@@ -189,6 +189,7 @@ class TerminalUI:
         table.add_row(escape("/accept <ids...|all>"), "Apply pending proposed changes")
         table.add_row(escape("/reject <id> [reason]"), "Reject a pending change with an optional reason")
         table.add_row("/cost", "Show session spend and caps")
+        table.add_row("/sessions", "List saved sessions (newest first)")
         table.add_row(escape("/resume <id>"), "Load and switch to a saved session")
         table.add_row("/help", "Show this command reference")
         table.add_row("/end", "End the session and write summary.md")
@@ -205,6 +206,36 @@ class TerminalUI:
         grid.add_row("Turn Cap", _fmt_usd(TURN_CAP_USD))
         self.console.print(
             Panel(grid, title="[bold blue]Cost[/]", title_align="left", border_style="blue")
+        )
+
+    def show_sessions(self, sessions: list[dict], current_id: str | None = None) -> None:
+        """Render saved sessions in a table sorted newest first."""
+        if not sessions:
+            self.console.print("[dim]No saved sessions found.[/]")
+            return
+        table = Table(show_header=True, header_style="bold dim", box=None, padding=(0, 2))
+        table.add_column("ID", style="bold")
+        table.add_column("Title")
+        table.add_column("Workspace", style="cyan")
+        table.add_column("Spend", justify="right")
+        table.add_column("Status")
+        for item in sessions:
+            sid = item.get("id", "")
+            sid_label = f"{escape(sid)} [dim](current)[/]" if current_id and sid == current_id else escape(sid)
+            title = escape(item.get("title") or "(untitled)")
+            workspace = escape(item.get("workspace") or "")
+            spend = _fmt_usd(float(item.get("spent_usd", 0.0)))
+            status = item.get("status", "active")
+            status_style = "green" if status == "active" else "dim"
+            table.add_row(
+                sid_label,
+                title,
+                workspace,
+                spend,
+                f"[{status_style}]{escape(status)}[/]",
+            )
+        self.console.print(
+            Panel(table, title="[bold cyan]Sessions[/]", title_align="left", border_style="cyan")
         )
 
     def show_changes(self, changes: dict) -> None:

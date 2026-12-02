@@ -5,7 +5,7 @@ import json
 import time
 from pathlib import Path
 from .loop import run_turn
-from .session import Session
+from .session import Session, list_sessions
 from .tools import apply_change, reject_change
 from .ui import TerminalUI
 
@@ -23,17 +23,41 @@ def _load_for_cli(session_id: str, ui: TerminalUI) -> Session | None:
     return loaded
 
 
+def _reload_after_error(session: Session, ui: TerminalUI) -> Session:
+    """Restore the last cleanly saved session state after a failed or interrupted turn."""
+    try:
+        return Session.load(session.id)
+    except FileNotFoundError:
+        return Session(
+            id=session.id,
+            workspace=session.workspace,
+            title=session.title,
+            status=session.status,
+            started_at=session.started_at,
+        )
+    except (KeyError, ValueError, json.JSONDecodeError, OSError) as e:
+        ui.show_error(f"Could not reload saved state for '{session.id}': {e}")
+        return session
+
+
 def main() -> None:
     """Run the interactive OpsPilot CLI session."""
     parser = argparse.ArgumentParser(prog="opspilot", description="OpsPilot agent CLI")
-    parser.add_argument("action", nargs="?", choices=["start", "resume"], default="start")
+    parser.add_argument("action", nargs="?", choices=["start", "resume", "sessions"], default="start")
     parser.add_argument("session_id", nargs="?", default=None, help="Session ID to resume")
     parser.add_argument("--workspace", default=None, help="Path to target workspace (required for start)")
     parser.add_argument("--title", default="", help="Optional session title")
     ns = parser.parse_args()
 
     ui = TerminalUI()
-    if ns.action == "resume":
+    if ns.action == "sessions":
+        if ns.session_id is not None:
+            parser.error(f"unexpected argument for 'sessions': {ns.session_id}")
+        if ns.workspace is not None:
+            parser.error("--workspace is not used with 'sessions'")
+        ui.show_sessions(list_sessions())
+        return
+    elif ns.action == "resume":
         if not ns.session_id:
             parser.error("session_id is required for 'resume'")
         if ns.workspace is not None:
@@ -99,6 +123,8 @@ def main() -> None:
             s.save_state()
         elif cmd == "/cost":
             ui.show_cost(s)
+        elif cmd == "/sessions":
+            ui.show_sessions(list_sessions(), current_id=s.id)
         elif cmd == "/resume":
             if len(args) != 1:
                 ui.show_error("usage: /resume <session_id>")
@@ -108,7 +134,14 @@ def main() -> None:
                 s = loaded
                 ui.banner(s, resumed=True)
         else:
-            run_turn(s, line, ui=ui)
+            try:
+                run_turn(s, line, ui=ui)
+            except KeyboardInterrupt:
+                s = _reload_after_error(s, ui)
+                ui.show_info("Turn interrupted; restored last saved state.")
+            except Exception as e:
+                s = _reload_after_error(s, ui)
+                ui.show_error(f"Turn failed ({type(e).__name__}: {e}). Restored last saved state.")
 
 
 if __name__ == "__main__":

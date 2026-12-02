@@ -261,3 +261,36 @@ class Session:
 def load_session(session_id: str) -> Session:
     """Load a persisted Session by ID."""
     return Session.load(session_id)
+
+
+def list_sessions() -> list[dict]:
+    """Scan SESSIONS_DIR and return saved session summaries sorted newest first."""
+    if not SESSIONS_DIR.is_dir():
+        return []
+    entries: list[tuple[tuple[str, float, str], dict]] = []
+    for d in SESSIONS_DIR.iterdir():
+        if not d.is_dir():
+            continue
+        meta_path = d / "meta.json"
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = Session.load_meta(d)
+            if not isinstance(meta, dict):
+                continue
+            sid = str(meta.get("id") or d.name)
+            started_at = str(meta.get("started_at") or _start_time_from_id(sid) or "")
+            item = {
+                "id": sid,
+                "title": str(meta.get("title") or ""),
+                "workspace": str(meta.get("workspace") or ""),
+                "spent_usd": float(meta.get("spent_usd", 0.0)),
+                "status": str(meta.get("status") or "active"),
+                "started_at": started_at,
+            }
+            mtime = meta_path.stat().st_mtime
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            continue
+        entries.append(((started_at, mtime, sid), item))
+    entries.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _, item in entries]

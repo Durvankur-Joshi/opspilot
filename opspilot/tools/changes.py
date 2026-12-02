@@ -37,19 +37,24 @@ def apply_change(session, cid: str) -> str:
     ch = session.changes[cid]
     if ch.status != "pending":
         return f"{cid} skipped: status is {ch.status}"
-    p = safe_path(session, ch.path)
-    if ch.old_text == "":
-        if p.exists():
-            ch.status, ch.note = "failed", "file now exists"
-            return f"{cid} failed: file already exists"
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(ch.new_text, encoding="utf-8")
-    else:
-        cur = p.read_text(encoding="utf-8")
-        if cur.count(ch.old_text) != 1:
-            ch.status, ch.note = "failed", "stale: file changed since proposal"
-            return f"{cid} failed: stale (file changed since it was proposed)"
-        p.write_text(cur.replace(ch.old_text, ch.new_text, 1), encoding="utf-8")
+    try:
+        p = safe_path(session, ch.path)
+        if ch.old_text == "":
+            if p.exists():
+                ch.status, ch.note = "failed", "file now exists"
+                return f"{cid} failed: file already exists"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(ch.new_text, encoding="utf-8")
+        else:
+            cur = p.read_text(encoding="utf-8")
+            if cur.count(ch.old_text) != 1:
+                ch.status, ch.note = "failed", "stale: file changed since proposal"
+                return f"{cid} failed: stale (file changed since it was proposed)"
+            p.write_text(cur.replace(ch.old_text, ch.new_text, 1), encoding="utf-8")
+    except (OSError, ToolError) as e:
+        err = f"{type(e).__name__}: {e}"
+        ch.status, ch.note = "failed", err
+        return f"{cid} failed: {err}"
     ch.status = "accepted"
     return f"{cid} applied"
 

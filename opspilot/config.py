@@ -2,8 +2,8 @@
 
 from pathlib import Path
 
-MODEL = "gemini-3.5-flash-lite"
-THINKING_LEVEL = "MEDIUM"    # LOW | MEDIUM | HIGH (gemini-3.8-flash default is MEDIUM)
+MODEL = "gemini-4-hydrogen"
+THINKING_LEVEL = "MEDIUM"   
 MAX_OUTPUT_TOKENS = 65_536
 TURN_CAP_USD = 5.00
 SESSION_CAP_USD = 25.00

@@ -2,6 +2,7 @@ Directory structure:
 └── opspilot/
     ├── opspilot-agent-guide.md
     ├── requirements.txt
+    ├── .env.example
     ├── opspilot/
     │   ├── __init__.py
     │   ├── __main__.py
@@ -9,6 +10,7 @@ Directory structure:
     │   ├── config.py
     │   ├── loop.py
     │   ├── session.py
+    │   ├── ui.py
     │   ├── prompts/
     │   │   └── system.md
     │   └── tools/
@@ -16,9 +18,11 @@ Directory structure:
     │       ├── changes.py
     │       ├── checks.py
     │       └── files.py
-    └── tmp/
-        ├── calc.py
-        └── test_calc.py
+    └── tests/
+        ├── test_session_end.py
+        ├── test_session_messages.py
+        ├── test_session_resume.py
+        └── test_session_state.py
 
 ================================================
 FILE: opspilot-agent-guide.md
@@ -903,9 +907,15 @@ FILE: requirements.txt
 google-genai>=1.0
 jsonschema>=4
 rich>=13
-# phase 3
-# fastapi
-# uvicorn[standard]
+
+
+
+
+================================================
+FILE: .env.example
+================================================
+# Get a key from Google AI Studio: https://aistudio.google.com/apikey
+GEMINI_API_KEY=your-google-ai-studio-api-key
 
 
 
@@ -922,66 +932,114 @@ FILE: opspilot/__main__.py
 """CLI entry point for the OpsPilot agent."""
 
 import argparse
+import json
 import time
 from pathlib import Path
-from rich.console import Console
-from rich.syntax import Syntax
 from .loop import run_turn
 from .session import Session
-from .tools import apply_change, diff_of, reject_change
+from .tools import apply_change, reject_change
+from .ui import TerminalUI
 
-con = Console()
+
+def _load_for_cli(session_id: str, ui: TerminalUI) -> Session | None:
+    """Load a saved session and verify its workspace directory still exists."""
+    try:
+        loaded = Session.load(session_id)
+    except (FileNotFoundError, KeyError, ValueError, json.JSONDecodeError) as e:
+        ui.show_error(f"Could not load session '{session_id}': {e}")
+        return None
+    if not loaded.workspace.is_dir():
+        ui.show_error(f"Workspace folder no longer exists: {loaded.workspace}")
+        return None
+    return loaded
 
 
 def main() -> None:
     """Run the interactive OpsPilot CLI session."""
     parser = argparse.ArgumentParser(prog="opspilot", description="OpsPilot agent CLI")
-    parser.add_argument("action", nargs="?", choices=["start"], default="start")
-    parser.add_argument("--workspace", required=True, help="Path to target workspace")
+    parser.add_argument("action", nargs="?", choices=["start", "resume"], default="start")
+    parser.add_argument("session_id", nargs="?", default=None, help="Session ID to resume")
+    parser.add_argument("--workspace", default=None, help="Path to target workspace (required for start)")
     parser.add_argument("--title", default="", help="Optional session title")
     ns = parser.parse_args()
 
-    ws = Path(ns.workspace).resolve()
-    s = Session(id=time.strftime("s_%Y%m%d_%H%M%S"), workspace=ws, title=ns.title)
-    con.print(f"session {s.id} on {ws}")
+    ui = TerminalUI()
+    if ns.action == "resume":
+        if not ns.session_id:
+            parser.error("session_id is required for 'resume'")
+        if ns.workspace is not None:
+            parser.error("--workspace is not used with 'resume'; workspace is loaded from meta.json")
+        s = _load_for_cli(ns.session_id, ui)
+        if s is None:
+            raise SystemExit(1)
+        ui.banner(s, resumed=True)
+    else:
+        if ns.session_id is not None:
+            parser.error(f"unexpected argument for 'start': {ns.session_id}")
+        if not ns.workspace:
+            parser.error("--workspace is required for 'start'")
+        ws = Path(ns.workspace).resolve()
+        if not ws.is_dir():
+            ui.show_error(f"workspace not found or not a folder: {ws}")
+            raise SystemExit(1)
+        s = Session(id=time.strftime("s_%Y%m%d_%H%M%S"), workspace=ws, title=ns.title)
+        ui.banner(s)
 
     while True:
         try:
-            line = con.input("[bold cyan]you> [/]").strip()
+            line = ui.prompt()
         except (KeyboardInterrupt, EOFError):
+            ui.show_info("Session ended.")
             break
         if not line:
             continue
         cmd, *args = line.split()
         if cmd == "/end":
+            summary_path = s.end()
+            ui.show_info(f"Session ended. Summary written to {summary_path}")
             break
+        elif cmd == "/help":
+            ui.show_help()
         elif cmd == "/changes":
-            for c in s.changes.values():
-                con.print(f"[bold]{c.id}[/] {c.status} {c.path}: {c.reason}")
-                if c.status == "pending":
-                    con.print(Syntax(diff_of(c), "diff"))
+            ui.show_changes(s.changes)
         elif cmd == "/accept":
+            if not args:
+                ui.show_error("usage: /accept <ids...|all>")
+                continue
             ids = (
                 [c.id for c in s.changes.values() if c.status == "pending"]
                 if args == ["all"]
                 else args
             )
+            if not ids:
+                ui.show_info("No pending changes to accept.")
+                continue
             for cid in ids:
                 msg = apply_change(s, cid)
-                con.print(msg)
+                ui.show_review_result(msg)
                 s.pending_notes.append(f"[review] {msg}")
+            s.save_state()
         elif cmd == "/reject":
             if not args:
-                con.print("usage: /reject <id> [reason]")
+                ui.show_error("usage: /reject <id> [reason]")
                 continue
             cid, reason = args[0], " ".join(args[1:]) or "no reason given"
             msg = reject_change(s, cid, reason)
-            con.print(msg)
+            ui.show_review_result(msg)
             s.pending_notes.append(f"[review] {msg}: {reason}")
+            s.save_state()
         elif cmd == "/cost":
-            con.print(f"session spend: ${s.spent_usd:.2f}")
+            ui.show_cost(s)
+        elif cmd == "/resume":
+            if len(args) != 1:
+                ui.show_error("usage: /resume <session_id>")
+                continue
+            loaded = _load_for_cli(args[0], ui)
+            if loaded is not None:
+                s = loaded
+                ui.banner(s, resumed=True)
         else:
-            con.print(run_turn(s, line))
+            run_turn(s, line, ui=ui)
 
 
 if __name__ == "__main__":
@@ -1021,8 +1079,8 @@ FILE: opspilot/config.py
 
 from pathlib import Path
 
-MODEL = "gemini-3.5-flash"
-THINKING_LEVEL = "MEDIUM"    # LOW | MEDIUM | HIGH (gemini-3.8-flash default is MEDIUM)
+MODEL = "gemini-4-hydrogen"
+THINKING_LEVEL = "MEDIUM"   
 MAX_OUTPUT_TOKENS = 65_536
 TURN_CAP_USD = 5.00
 SESSION_CAP_USD = 25.00
@@ -1067,6 +1125,7 @@ from .config import (
     TURN_CAP_USD,
 )
 from .tools import DISPATCH, GEMINI_TOOLS, SCHEMA_BY_NAME, ToolError
+from .ui import TerminalUI
 
 SYSTEM = Path(__file__).with_name("prompts").joinpath("system.md").read_text(encoding="utf-8")
 
@@ -1157,14 +1216,29 @@ def run_tool(session, fc) -> types.Part:
     )
 
 
-def run_turn(session, user_text: str) -> str:
+def _parse_args(raw_args) -> dict:
+    """Safely extract tool call arguments as a dict for UI display."""
+    if isinstance(raw_args, dict):
+        return raw_args
+    try:
+        parsed = json.loads(raw_args or "{}")
+        return parsed if isinstance(parsed, dict) else {}
+    except (json.JSONDecodeError, TypeError):
+        return {}
+
+
+def run_turn(session, user_text: str, ui: TerminalUI | None = None) -> str:
     """One turn: loop until Gemini stops calling tools, or a guardrail stops it."""
+    ui = ui or TerminalUI()
+    ui.start_turn()
+
     parts = [types.Part.from_text(text=n) for n in session.pending_notes]
     parts.append(types.Part.from_text(text=user_text))
     session.pending_notes.clear()
     _add_user_parts(session, parts)
 
     turn_cost, tool_calls = 0.0, 0
+    session.audit("turn", user_chars=len(user_text))
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM,
         tools=GEMINI_TOOLS,
@@ -1175,28 +1249,40 @@ def run_turn(session, user_text: str) -> str:
 
     while True:
         if turn_cost >= TURN_CAP_USD or session.spent_usd >= SESSION_CAP_USD:
-            return _stop(session, "budget_exceeded", turn_cost)
+            return _stop(session, "budget_exceeded", turn_cost, ui)
 
         model_parts: list[types.Part] = []
         finish_reason = None
         usage_metadata = None
 
-        for chunk in get_client().models.generate_content_stream(
-            model=MODEL,
-            contents=session.messages,
-            config=config,
-        ):
-            if chunk.usage_metadata:
-                usage_metadata = chunk.usage_metadata
-            if chunk.candidates:
-                cand = chunk.candidates[0]
-                if cand.finish_reason:
-                    finish_reason = cand.finish_reason
-                if cand.content and cand.content.parts:
-                    for part in cand.content.parts:
-                        if part.text and not part.thought:
-                            print(part.text, end="", flush=True)
-                        _append_model_part(model_parts, part)
+        status = ui.thinking("Thinking...")
+        status.start()
+        thinking_active = True
+        stream = ui.response_stream()
+        try:
+            for chunk in get_client().models.generate_content_stream(
+                model=MODEL,
+                contents=session.messages,
+                config=config,
+            ):
+                if chunk.usage_metadata:
+                    usage_metadata = chunk.usage_metadata
+                if chunk.candidates:
+                    cand = chunk.candidates[0]
+                    if cand.finish_reason:
+                        finish_reason = cand.finish_reason
+                    if cand.content and cand.content.parts:
+                        for part in cand.content.parts:
+                            if part.text and not part.thought:
+                                if thinking_active:
+                                    status.stop()
+                                    thinking_active = False
+                                stream.append(part.text)
+                            _append_model_part(model_parts, part)
+        finally:
+            if thinking_active:
+                status.stop()
+            stream.finish()
 
         cost = cost_of(usage_metadata)
         turn_cost += cost
@@ -1209,37 +1295,49 @@ def run_turn(session, user_text: str) -> str:
             usage=usage_metadata.model_dump(mode="json", exclude_none=True) if usage_metadata else None,
         )
 
+        if finish_name in _STOP_FINISH_REASONS:
+            safe_parts = [p for p in model_parts if not p.function_call]
+            if safe_parts:
+                session.messages.append(types.Content(role="model", parts=safe_parts))
+            return _stop(session, finish_name.lower(), turn_cost, ui)
+
         # Append the FULL model Content (including thought_signature parts) unchanged.
         if model_parts:
             session.messages.append(types.Content(role="model", parts=model_parts))
 
-        if finish_name in _STOP_FINISH_REASONS:
-            return _stop(session, finish_name.lower(), turn_cost)
-
         calls = [p.function_call for p in model_parts if p.function_call]
         if not calls:
-            return f"\n[turn done: ${turn_cost:.2f}, session ${session.spent_usd:.2f}]"
+            session.save()
+            pending = [c.id for c in session.changes.values() if c.status == "pending"]
+            ui.turn_footer(turn_cost, session.spent_usd, pending)
+            return f"turn done: ${turn_cost:.4f}, session ${session.spent_usd:.4f}"
 
         # Run ALL calls, return ALL FunctionResponse parts in ONE user Content.
         tool_calls += len(calls)
-        results = [run_tool(session, fc) for fc in calls]
+        results = []
         for fc in calls:
-            print(f"\n  [{fc.name}] {str(fc.args)[:100]}")
+            with ui.thinking(f"Running {fc.name}..."):
+                res = run_tool(session, fc)
+            results.append(res)
+            ui.tool_call(fc.name, _parse_args(fc.args), res.function_response.response)
         session.messages.append(types.Content(role="user", parts=results))
 
         if tool_calls >= MAX_TOOL_CALLS_PER_TURN:
-            return _stop(session, "tool_call_limit", turn_cost)
+            return _stop(session, "tool_call_limit", turn_cost, ui)
 
 
-def _stop(session, reason: str, turn_cost: float) -> str:
+def _stop(session, reason: str, turn_cost: float, ui: TerminalUI | None = None) -> str:
     pending = [c.id for c in session.changes.values() if c.status == "pending"]
     session.pending_notes.append(
         f"[harness] The previous turn was stopped ({reason}). Proposals kept: {pending}. "
         "Continue from where you left off if asked."
     )
+    session.save()
+    if ui is not None:
+        ui.turn_footer(turn_cost, session.spent_usd, pending, stopped_reason=reason)
     return (
-        f"\n[turn stopped: {reason}. ${turn_cost:.2f} this turn. "
-        f"Pending changes kept: {pending or 'none'}]"
+        f"turn stopped: {reason}. ${turn_cost:.4f} this turn. "
+        f"Pending changes kept: {pending or 'none'}"
     )
 
 
@@ -1250,10 +1348,64 @@ FILE: opspilot/session.py
 """Session, Change, and audit logging models."""
 
 import json
+import os
+import re
+import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from google.genai import types
 from .config import SESSIONS_DIR
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write text to path via a temporary file and atomic rename."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = Path(f.name)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _start_time_from_id(session_id: str) -> str:
+    """Infer a formatted start timestamp from a standard s_YYYYMMDD_HHMMSS ID."""
+    m = re.match(r"^s_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})$", session_id)
+    if not m:
+        return ""
+    y, mo, d, h, mi, s = m.groups()
+    return f"{y}-{mo}-{d} {h}:{mi}:{s}"
+
+
+def _md_cell(text: str) -> str:
+    """Sanitize a string for inclusion inside a Markdown table cell."""
+    return " ".join(str(text).splitlines()).strip().replace("|", "\\|")
+
+
+def _fmt_cost(amount: float) -> str:
+    """Format a USD spend value for summary display."""
+    if amount <= 0:
+        return "$0.00"
+    if amount < 0.01:
+        return f"${amount:.4f}"
+    return f"${amount:.2f}"
 
 
 @dataclass
@@ -1280,6 +1432,8 @@ class Session:
     changes: dict = field(default_factory=dict)    # id -> Change
     spent_usd: float = 0.0
     pending_notes: list = field(default_factory=list)  # review outcomes to tell the model next turn
+    status: str = "active"     # active | ended
+    started_at: str = field(default_factory=lambda: time.strftime("%Y-%m-%d %H:%M:%S"))
 
     @property
     def dir(self) -> Path:
@@ -1292,6 +1446,474 @@ class Session:
         """Append one JSONL audit entry to the session log."""
         with open(self.dir / "audit.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps({"t": time.time(), "event": event, **data}, default=str) + "\n")
+
+    def save_messages(self) -> Path:
+        """Atomically persist conversation messages as JSON."""
+        path = self.dir / "messages.json"
+        data = [m.model_dump_json(exclude_none=True) for m in self.messages]
+        _atomic_write_text(path, json.dumps(data))
+        return path
+
+    @classmethod
+    def load_messages(cls, session_dir: Path) -> list[types.Content]:
+        """Load persisted conversation messages from a session directory."""
+        raw = json.loads((Path(session_dir) / "messages.json").read_text(encoding="utf-8"))
+        return [types.Content.model_validate_json(x) for x in raw]
+
+    def save_changes(self) -> Path:
+        """Atomically persist proposed changes as JSON."""
+        path = self.dir / "changes.json"
+        data = [asdict(c) for c in self.changes.values()]
+        _atomic_write_text(path, json.dumps(data, indent=2))
+        return path
+
+    @classmethod
+    def load_changes(cls, session_dir: Path) -> dict[str, Change]:
+        """Load persisted changes from a session directory."""
+        path = Path(session_dir) / "changes.json"
+        if not path.exists():
+            return {}
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return {d["id"]: Change(**d) for d in raw}
+
+    def save_meta(self) -> Path:
+        """Atomically persist session metadata, spend, and pending review notes."""
+        path = self.dir / "meta.json"
+        data = {
+            "id": self.id,
+            "workspace": str(self.workspace),
+            "title": self.title,
+            "spent_usd": self.spent_usd,
+            "pending_notes": list(self.pending_notes),
+            "status": self.status,
+            "started_at": self.started_at,
+        }
+        _atomic_write_text(path, json.dumps(data, indent=2))
+        return path
+
+    @classmethod
+    def load_meta(cls, session_dir: Path) -> dict:
+        """Load persisted session metadata from a session directory."""
+        return json.loads((Path(session_dir) / "meta.json").read_text(encoding="utf-8"))
+
+    def save_state(self) -> None:
+        """Persist changes and metadata after user review actions."""
+        self.save_changes()
+        self.save_meta()
+
+    def save(self) -> None:
+        """Persist full session state (messages, changes, and metadata)."""
+        self.save_messages()
+        self.save_changes()
+        self.save_meta()
+
+    @classmethod
+    def load(cls, session_id: str) -> "Session":
+        """Load a complete Session from SESSIONS_DIR by session_id."""
+        root = SESSIONS_DIR.resolve()
+        d = (root / session_id).resolve()
+        if not d.is_relative_to(root) or d == root or not (d / "meta.json").exists():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        meta = cls.load_meta(d)
+        messages = cls.load_messages(d) if (d / "messages.json").exists() else []
+        changes = cls.load_changes(d)
+        return cls(
+            id=meta["id"],
+            workspace=Path(meta["workspace"]),
+            title=meta.get("title", ""),
+            messages=messages,
+            changes=changes,
+            spent_usd=float(meta.get("spent_usd", 0.0)),
+            pending_notes=list(meta.get("pending_notes", [])),
+            status=meta.get("status", "active"),
+            started_at=meta.get("started_at") or _start_time_from_id(meta["id"]),
+        )
+
+    def audit_counts(self) -> dict[str, int]:
+        """Count turns, model calls, and tool calls from audit.jsonl."""
+        turns = model_calls = tool_calls = 0
+        audit_path = self.dir / "audit.jsonl"
+        if audit_path.exists():
+            for line in audit_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    ev = json.loads(line).get("event")
+                except json.JSONDecodeError:
+                    continue
+                if ev == "turn":
+                    turns += 1
+                elif ev == "model":
+                    model_calls += 1
+                elif ev == "tool":
+                    tool_calls += 1
+
+        if turns == 0 and model_calls > 0:
+            user_turns = sum(
+                1
+                for m in self.messages
+                if m.role == "user" and any(p.text is not None for p in (m.parts or []))
+            )
+            turns = user_turns or model_calls
+
+        return {"turns": turns, "model_calls": model_calls, "tool_calls": tool_calls}
+
+    def build_summary(self) -> str:
+        """Build a deterministic Markdown summary from recorded session state."""
+        counts = self.audit_counts()
+        lines = [
+            "# OpsPilot Session Summary",
+            "",
+            f"- **Session:** `{self.id}`",
+            f"- **Title:** {self.title or '(untitled)'}",
+            f"- **Workspace:** `{self.workspace}`",
+            f"- **Started:** {self.started_at or '(unknown)'}",
+            f"- **Status:** {self.status}",
+            f"- **Total Cost:** {_fmt_cost(self.spent_usd)}",
+            "",
+            "## Activity",
+            "",
+            f"- **Turns:** {counts['turns']}",
+            f"- **Model calls:** {counts['model_calls']}",
+            f"- **Tool calls:** {counts['tool_calls']}",
+            "",
+            "## Changes",
+            "",
+        ]
+        if not self.changes:
+            lines.append("No changes proposed.")
+        else:
+            lines.extend([
+                "| ID | File | Status | Reason | Note |",
+                "|---|---|---|---|---|",
+            ])
+            for c in self.changes.values():
+                lines.append(
+                    f"| {_md_cell(c.id)} | `{_md_cell(c.path)}` | {_md_cell(c.status)} | "
+                    f"{_md_cell(c.reason)} | {_md_cell(c.note)} |"
+                )
+        lines.append("")
+        return "\n".join(lines)
+
+    def end(self) -> Path:
+        """Mark the session ended, persist metadata/state, and write summary.md."""
+        self.status = "ended"
+        self.save()
+        summary_path = self.dir / "summary.md"
+        _atomic_write_text(summary_path, self.build_summary())
+        return summary_path
+
+
+def load_session(session_id: str) -> Session:
+    """Load a persisted Session by ID."""
+    return Session.load(session_id)
+
+
+
+================================================
+FILE: opspilot/ui.py
+================================================
+"""Rich terminal UI for OpsPilot CLI output and streaming responses."""
+
+import re
+from rich.console import Console
+from rich.live import Live
+from rich.markdown import Markdown
+from rich.markup import escape
+from rich.panel import Panel
+from rich.rule import Rule
+from rich.syntax import Syntax
+from rich.table import Table
+from .config import MODEL, SESSION_CAP_USD, TURN_CAP_USD
+from .tools.changes import diff_of
+
+_STATUS_STYLES = {
+    "pending": "yellow",
+    "accepted": "green",
+    "rejected": "red",
+    "failed": "bold red",
+}
+
+
+def _fmt_usd(amount: float) -> str:
+    """Format a USD spend amount concisely."""
+    if amount <= 0:
+        return "$0.00"
+    if amount < 0.01:
+        return f"${amount:.4f}"
+    return f"${amount:.2f}"
+
+
+def _truncate(text: str, limit: int = 80) -> str:
+    """Collapse whitespace and truncate text cleanly."""
+    clean = " ".join(str(text).splitlines()).strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 1] + "…"
+
+
+def _format_tool_args(name: str, args: dict) -> str:
+    """Format tool arguments into a concise single-line summary."""
+    if name == "list_files":
+        path = args.get("path", ".")
+        pattern = args.get("pattern")
+        return f"{path} ({pattern})" if pattern else str(path)
+    if name == "read_file":
+        path = str(args.get("path", ""))
+        offset = args.get("offset")
+        limit = args.get("limit")
+        if offset is not None or limit is not None:
+            start = offset if offset is not None else 1
+            end = f"{start + limit - 1}" if limit is not None else ""
+            return f"{path} ({start}..{end})"
+        return path
+    if name == "search":
+        parts = [f"/{args.get('regex', '')}/"]
+        if args.get("path"):
+            parts.append(f"in {args['path']}")
+        if args.get("glob"):
+            parts.append(f"({args['glob']})")
+        return _truncate(" ".join(parts), 80)
+    if name in ("propose_edit", "propose_new_file"):
+        path = args.get("path", "")
+        reason = args.get("reason", "")
+        summary = f"{path} — {reason}" if reason else str(path)
+        return _truncate(summary, 80)
+    if name == "run_check":
+        return _truncate(str(args.get("command", "")), 80)
+    pairs = ", ".join(f"{k}={v}" for k, v in args.items())
+    return _truncate(pairs, 80)
+
+
+def _format_tool_badge(name: str, payload: dict) -> str:
+    """Build a Rich-markup status badge from a tool response payload."""
+    if "error" in payload:
+        first_line = str(payload["error"]).splitlines()[0] if payload["error"] else "error"
+        return f"[red]✗ {escape(_truncate(first_line, 90))}[/]"
+    result = str(payload.get("result", ""))
+    if name in ("propose_edit", "propose_new_file"):
+        m = re.search(r"\b(c\d+)\b", result)
+        return f"[green]✓ queued {escape(m.group(1))}[/]" if m else "[green]✓[/]"
+    if name == "run_check":
+        m = re.match(r"exit=(-?\d+)", result)
+        if m:
+            code = int(m.group(1))
+            if code == 0:
+                return "[green]✓ exit 0[/]"
+            return f"[yellow]! exit {code}[/]"
+    return "[green]✓[/]"
+
+
+class _ResponseStream:
+    """Incrementally renders streamed Markdown inside a live-updating Rich panel."""
+
+    def __init__(self, console: Console) -> None:
+        self._console = console
+        self._buffer = ""
+        self._live: Live | None = None
+
+    def _make_panel(self, text: str) -> Panel:
+        return Panel(
+            Markdown(text),
+            title="[bold green]OpsPilot[/]",
+            title_align="left",
+            border_style="green",
+            padding=(1, 2),
+        )
+
+    def append(self, chunk: str) -> None:
+        """Append a text chunk and update the transient live Markdown panel."""
+        if not chunk:
+            return
+        self._buffer += chunk
+        if self._live is None:
+            self._live = Live(
+                self._make_panel(self._buffer),
+                console=self._console,
+                refresh_per_second=12,
+                transient=True,
+            )
+            self._live.start()
+        else:
+            self._live.update(self._make_panel(self._buffer))
+
+    def finish(self) -> None:
+        """Stop the transient live view and print the final formatted panel once."""
+        if self._live is not None:
+            self._live.stop()
+            self._live = None
+        final_text = self._buffer.strip()
+        if final_text:
+            self._console.print()
+            self._console.print(self._make_panel(final_text))
+
+
+class TerminalUI:
+    """Rich-backed terminal presenter for OpsPilot sessions and turns."""
+
+    def __init__(self, console: Console | None = None) -> None:
+        self.console = console or Console()
+        self._tools_header_shown = False
+
+    def banner(self, session, resumed: bool = False) -> None:
+        """Display the session metadata and command summary banner."""
+        grid = Table.grid(padding=(0, 2))
+        grid.add_column(style="bold dim")
+        grid.add_column()
+        grid.add_row("Session", escape(session.id))
+        grid.add_row("Workspace", escape(str(session.workspace)))
+        if session.title:
+            grid.add_row("Title", escape(session.title))
+        grid.add_row("Model", escape(MODEL))
+        if resumed:
+            pending_count = sum(1 for c in session.changes.values() if c.status == "pending")
+            status_suffix = " · ended" if getattr(session, "status", "active") == "ended" else ""
+            grid.add_row(
+                "Restored",
+                f"{len(session.messages)} messages · {len(session.changes)} changes "
+                f"({pending_count} pending) · {_fmt_usd(session.spent_usd)} spent{status_suffix}",
+            )
+        grid.add_row(
+            "Commands",
+            "[cyan]/changes[/]  [cyan]/accept[/]  [cyan]/reject[/]  [cyan]/cost[/]  "
+            "[cyan]/resume[/]  [cyan]/help[/]  [cyan]/end[/]",
+        )
+        title = "[bold cyan]OpsPilot[/] [dim](resumed)[/]" if resumed else "[bold cyan]OpsPilot[/]"
+        self.console.print(
+            Panel(grid, title=title, title_align="left", border_style="cyan")
+        )
+
+    def prompt(self) -> str:
+        """Prompt for user input."""
+        return self.console.input("\n[bold cyan]you>[/] ").strip()
+
+    def show_error(self, message: str) -> None:
+        """Print an error message."""
+        self.console.print(f"[red]{escape(message)}[/]")
+
+    def show_info(self, message: str) -> None:
+        """Print an informational message."""
+        self.console.print(f"[dim]{escape(message)}[/]")
+
+    def show_help(self) -> None:
+        """Display available CLI commands."""
+        table = Table(show_header=False, box=None, padding=(0, 2))
+        table.add_column(style="bold cyan")
+        table.add_column()
+        table.add_row("/changes", "List proposed changes and view pending diffs")
+        table.add_row(escape("/accept <ids...|all>"), "Apply pending proposed changes")
+        table.add_row(escape("/reject <id> [reason]"), "Reject a pending change with an optional reason")
+        table.add_row("/cost", "Show session spend and caps")
+        table.add_row(escape("/resume <id>"), "Load and switch to a saved session")
+        table.add_row("/help", "Show this command reference")
+        table.add_row("/end", "End the session and write summary.md")
+        self.console.print(
+            Panel(table, title="[bold cyan]Commands[/]", title_align="left", border_style="cyan")
+        )
+
+    def show_cost(self, session) -> None:
+        """Display current session spend against configured caps."""
+        grid = Table.grid(padding=(0, 2))
+        grid.add_column(style="bold dim")
+        grid.add_column()
+        grid.add_row("Session Spend", f"{_fmt_usd(session.spent_usd)} / {_fmt_usd(SESSION_CAP_USD)}")
+        grid.add_row("Turn Cap", _fmt_usd(TURN_CAP_USD))
+        self.console.print(
+            Panel(grid, title="[bold blue]Cost[/]", title_align="left", border_style="blue")
+        )
+
+    def show_changes(self, changes: dict) -> None:
+        """Render the list of proposed changes and unified diffs for pending items."""
+        if not changes:
+            self.console.print("[dim]No proposed changes in this session yet.[/]")
+            return
+        self.console.print()
+        self.console.print(Rule("[bold]Proposed Changes[/]", align="left", style="cyan"))
+        for c in changes.values():
+            style = _STATUS_STYLES.get(c.status, "white")
+            note_part = f" [dim]({escape(c.note)})[/]" if c.note else ""
+            self.console.print(
+                f"  [{style}]{escape(c.status)}[/] [bold]{escape(c.id)}[/] "
+                f"[cyan]{escape(c.path)}[/]: {escape(c.reason)}{note_part}"
+            )
+            if c.status == "pending":
+                diff_text = diff_of(c) or "(empty diff)"
+                self.console.print(
+                    Panel(
+                        Syntax(diff_text, "diff", theme="monokai", word_wrap=True),
+                        title=f"[yellow]{escape(c.id)}[/] [dim]{escape(c.path)}[/]",
+                        title_align="left",
+                        border_style="yellow",
+                    )
+                )
+
+    def show_review_result(self, msg: str) -> None:
+        """Render the outcome of an /accept or /reject action."""
+        if msg.endswith(" applied"):
+            self.console.print(f"[green]✓ {escape(msg)}[/]")
+        elif msg.endswith(" rejected"):
+            self.console.print(f"[yellow]✗ {escape(msg)}[/]")
+        else:
+            self.console.print(f"[red]! {escape(msg)}[/]")
+
+    def start_turn(self) -> None:
+        """Reset per-turn display state."""
+        self._tools_header_shown = False
+
+    def thinking(self, message: str = "Thinking..."):
+        """Return a Rich status spinner context manager."""
+        return self.console.status(f"[dim]{escape(message)}[/]", spinner="dots")
+
+    def tool_call(self, name: str, args: dict, payload: dict) -> None:
+        """Print one concisely formatted tool activity line."""
+        if not self._tools_header_shown:
+            self.console.print()
+            self.console.print(Rule("[dim]Tool Activity[/]", align="left", style="dim"))
+            self._tools_header_shown = True
+        summary = _format_tool_args(name, args)
+        badge = _format_tool_badge(name, payload)
+        self.console.print(f"  [bold magenta]{escape(name)}[/] {escape(summary)}  {badge}")
+
+    def response_stream(self) -> _ResponseStream:
+        """Create a live Markdown response stream renderer."""
+        return _ResponseStream(self.console)
+
+    def turn_footer(
+        self,
+        turn_cost: float,
+        session_cost: float,
+        pending_ids: list[str],
+        stopped_reason: str | None = None,
+    ) -> None:
+        """Print turn completion metadata or a stopped-turn warning panel."""
+        if stopped_reason:
+            grid = Table.grid(padding=(0, 2))
+            grid.add_column(style="bold dim")
+            grid.add_column()
+            grid.add_row("Reason", escape(stopped_reason))
+            grid.add_row("Turn Cost", _fmt_usd(turn_cost))
+            grid.add_row("Session Spend", _fmt_usd(session_cost))
+            grid.add_row("Pending Kept", escape(", ".join(pending_ids)) if pending_ids else "none")
+            self.console.print(
+                Panel(
+                    grid,
+                    title="[bold yellow]Turn Stopped[/]",
+                    title_align="left",
+                    border_style="yellow",
+                )
+            )
+            return
+
+        footer = f"[dim]Turn: {_fmt_usd(turn_cost)}  •  Session: {_fmt_usd(session_cost)}[/]"
+        if pending_ids:
+            ids_str = ", ".join(pending_ids)
+            count = len(pending_ids)
+            footer += (
+                f"  [yellow]•  {count} pending ({escape(ids_str)}) "
+                "— run /changes or /accept all[/]"
+            )
+        self.console.print(footer)
 
 
 
@@ -1313,8 +1935,11 @@ How you work:
 - If you cannot do something with the tools you have, say so plainly. Never claim
   a change you did not propose.
 
-End every turn with: what you proposed (by change id), why, risks, and anything
-left undone.
+Format every final reply using clean Markdown sections:
+- Start with `### Summary` explaining what you found or answered concisely.
+- When you propose edits or new files, include `### Proposed Changes` listing each change ID (`c1`, `c2`, ...), file path, and reason.
+- Include `### Risks & Next Steps` only when there are real risks, caveats, or items left undone.
+- Never repeat instruction text verbatim as headings or bullet labels.
 
 
 
@@ -1649,15 +2274,908 @@ def search(session, regex: str, path: str = ".", glob: str = "*") -> str:
 
 
 ================================================
-FILE: tmp/calc.py
+FILE: tests/test_session_end.py
 ================================================
-def add(a, b):
-    return a - b
+"""Tests for /end summary.md generation and session status='ended'."""
+
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+import pytest
+from google.genai import types
+from rich.console import Console
+import opspilot.__main__ as main_mod
+import opspilot.loop as loop_mod
+import opspilot.session as session_mod
+from opspilot.session import Change, Session
+from opspilot.tools import apply_change, reject_change
+from opspilot.ui import TerminalUI
 
 
+@pytest.fixture()
+def workspace(tmp_path: Path) -> Path:
+    """Create a tiny workspace for end/summary tests."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    return ws
+
+
+def _usage() -> types.GenerateContentResponseUsageMetadata:
+    return types.GenerateContentResponseUsageMetadata(
+        prompt_token_count=500,
+        candidates_token_count=100,
+        total_token_count=600,
+    )
+
+
+def _chunk(parts=None, finish_reason=None):
+    content = types.Content(role="model", parts=parts) if parts is not None else None
+    return SimpleNamespace(
+        usage_metadata=_usage(),
+        candidates=[SimpleNamespace(finish_reason=finish_reason, content=content)],
+    )
+
+
+def test_end_writes_summary_and_marks_ended(tmp_path: Path, workspace: Path, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    s = Session(
+        id="s_20261202_184500",
+        workspace=workspace,
+        title="Fix calc add",
+        started_at="2026-12-02 18:45:00",
+    )
+    ui = TerminalUI(Console(quiet=True))
+    step = {"n": 0}
+
+    class FakeModels:
+        def generate_content_stream(self, model, contents, config):
+            step["n"] += 1
+            if step["n"] == 1:
+                yield _chunk(
+                    parts=[
+                        types.Part(function_call=types.FunctionCall(id="1", name="read_file", args={"path": "calc.py"})),
+                        types.Part(
+                            function_call=types.FunctionCall(
+                                id="2",
+                                name="propose_edit",
+                                args={
+                                    "path": "calc.py",
+                                    "old_text": "    return a - b",
+                                    "new_text": "    return a + b",
+                                    "reason": "Fix addition",
+                                },
+                            )
+                        ),
+                    ]
+                )
+                yield _chunk(finish_reason="STOP")
+            elif step["n"] == 2:
+                yield _chunk(parts=[types.Part(text="### Summary\n\nProposed c1.")])
+                yield _chunk(finish_reason="STOP")
+            else:
+                yield _chunk(parts=[types.Part(text="### Summary\n\nFollow-up complete.")])
+                yield _chunk(finish_reason="STOP")
+
+    with patch.object(loop_mod, "get_client", return_value=SimpleNamespace(models=FakeModels())):
+        loop_mod.run_turn(s, "Fix calc.py", ui=ui)
+        s.changes["c2"] = Change("c2", "calc.py", "def add(a, b):", "def sum2(a, b):", "Rename")
+        assert apply_change(s, "c1") == "c1 applied"
+        assert reject_change(s, "c2", "keep old API") == "c2 rejected"
+        loop_mod.run_turn(s, "Any risks?", ui=ui)
+
+    summary_path = s.end()
+    assert summary_path == s.dir / "summary.md"
+    assert summary_path.exists()
+    assert not list(s.dir.glob("*.tmp"))
+
+    text = summary_path.read_text(encoding="utf-8")
+    assert "Fix calc add" in text
+    assert str(workspace) in text
+    assert "2026-12-02 18:45:00" in text
+    assert "**Status:** ended" in text
+    assert "**Turns:** 2" in text
+    assert "**Tool calls:** 2" in text
+    assert "| c1 | `calc.py` | accepted | Fix addition |  |" in text
+    assert "| c2 | `calc.py` | rejected | Rename | keep old API |" in text
+
+    meta = Session.load_meta(s.dir)
+    assert meta["status"] == "ended"
+    assert meta["started_at"] == "2026-12-02 18:45:00"
+
+    reloaded = Session.load(s.id)
+    assert reloaded.status == "ended"
+
+
+def test_cli_end_writes_summary_while_eof_leaves_active(tmp_path: Path, workspace: Path, monkeypatch):
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", sessions_dir)
+
+    # 1. Explicit /end marks ended and writes summary.md
+    rec1 = Console(record=True, width=200)
+    monkeypatch.setattr(main_mod, "TerminalUI", lambda: TerminalUI(rec1))
+    monkeypatch.setattr(TerminalUI, "prompt", lambda self: "/end")
+    monkeypatch.setattr(sys, "argv", ["opspilot", "start", "--workspace", str(workspace), "--title", "explicit end"])
+    main_mod.main()
+
+    dirs = sorted(p for p in sessions_dir.iterdir() if p.is_dir())
+    assert len(dirs) == 1
+    d1 = dirs[0]
+    assert (d1 / "summary.md").exists()
+    assert Session.load_meta(d1)["status"] == "ended"
+    assert "Summary written to" in rec1.export_text()
+
+    # 2. EOFError leaves session active without writing summary.md
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions_eof")
+    rec2 = Console(record=True, width=200)
+    monkeypatch.setattr(main_mod, "TerminalUI", lambda: TerminalUI(rec2))
+
+    def fake_run_turn(session, user_text, ui=None):
+        session.spent_usd += 0.01
+        session.save()
+        return "ok"
+
+    prompts = iter(["Hello"])
+
+    def prompt_then_eof(self):
+        try:
+            return next(prompts)
+        except StopIteration:
+            raise EOFError
+
+    monkeypatch.setattr(TerminalUI, "prompt", prompt_then_eof)
+    monkeypatch.setattr(main_mod, "run_turn", fake_run_turn)
+    monkeypatch.setattr(sys, "argv", ["opspilot", "start", "--workspace", str(workspace), "--title", "eof close"])
+    main_mod.main()
+
+    eof_dirs = [p for p in (tmp_path / "sessions_eof").iterdir() if p.is_dir()]
+    assert len(eof_dirs) == 1
+    d2 = eof_dirs[0]
+    assert not (d2 / "summary.md").exists()
+    assert Session.load_meta(d2)["status"] == "active"
+
+
+def test_build_summary_empty_and_table_escaping(tmp_path: Path, workspace: Path, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    s = Session(id="s_escape", workspace=workspace, title="escape")
+    assert "No changes proposed." in s.build_summary()
+
+    s.changes["c1"] = Change(
+        "c1",
+        "a|b.py",
+        "old",
+        "new",
+        "line1\nline2 | piped",
+        status="rejected",
+        note="bad | idea\nfix",
+    )
+    summary = s.build_summary()
+    assert "| c1 | `a\\|b.py` | rejected | line1 line2 \\| piped | bad \\| idea fix |" in summary
+
+
+def test_legacy_audit_counts_without_turn_event(tmp_path: Path, workspace: Path, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    s = Session(
+        id="s_20261202_170000",
+        workspace=workspace,
+        title="legacy",
+        messages=[
+            types.Content(role="user", parts=[types.Part.from_text(text="turn 1")]),
+            types.Content(role="model", parts=[types.Part.from_text(text="ans 1")]),
+            types.Content(role="user", parts=[types.Part.from_text(text="turn 2")]),
+            types.Content(role="model", parts=[types.Part.from_text(text="ans 2")]),
+        ],
+    )
+    (s.dir / "audit.jsonl").write_text(
+        "\n".join([
+            json.dumps({"t": 1.0, "event": "model"}),
+            json.dumps({"t": 2.0, "event": "tool", "name": "read_file"}),
+            "not valid json",
+            json.dumps({"t": 3.0, "event": "model"}),
+            json.dumps({"t": 4.0, "event": "tool", "name": "search"}),
+            json.dumps({"t": 5.0, "event": "model"}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    counts = s.audit_counts()
+    assert counts == {"turns": 2, "model_calls": 3, "tool_calls": 2}
+
+
+
 ================================================
-FILE: tmp/test_calc.py
+FILE: tests/test_session_messages.py
 ================================================
-def test_add():
-    assert add(2, 3) == 5
+"""Tests for atomic Session message persistence and turn-boundary saving."""
+
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+import pytest
+from google.genai import types
+from rich.console import Console
+import opspilot.loop as loop_mod
+import opspilot.session as session_mod
+from opspilot.session import Session
+from opspilot.ui import TerminalUI
+
+
+@pytest.fixture()
+def workspace(tmp_path: Path) -> Path:
+    """Create a tiny workspace for loop tests."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    return ws
+
+
+@pytest.fixture()
+def quiet_ui() -> TerminalUI:
+    return TerminalUI(Console(quiet=True))
+
+
+def _usage() -> types.GenerateContentResponseUsageMetadata:
+    return types.GenerateContentResponseUsageMetadata(
+        prompt_token_count=100,
+        candidates_token_count=20,
+        total_token_count=120,
+    )
+
+
+def _chunk(parts=None, finish_reason=None):
+    content = types.Content(role="model", parts=parts) if parts is not None else None
+    return SimpleNamespace(
+        usage_metadata=_usage(),
+        candidates=[SimpleNamespace(finish_reason=finish_reason, content=content)],
+    )
+
+
+def _ends_with_unanswered_call(messages: list[types.Content]) -> bool:
+    return bool(messages and messages[-1].role == "model" and any(p.function_call for p in messages[-1].parts))
+
+
+def test_messages_round_trip_with_binary_thought_signature(tmp_path: Path, workspace: Path, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    sig = b"\x00\x01\xff\xfe\x80sig"
+    s = Session(id="s_roundtrip", workspace=workspace, title="rt")
+    s.messages = [
+        types.Content(role="user", parts=[types.Part.from_text(text="Check calc.py")]),
+        types.Content(
+            role="model",
+            parts=[
+                types.Part(text="thinking...", thought=True),
+                types.Part(
+                    function_call=types.FunctionCall(id="call_1", name="read_file", args={"path": "calc.py"}),
+                    thought_signature=sig,
+                ),
+            ],
+        ),
+        types.Content(
+            role="user",
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id="call_1",
+                        name="read_file",
+                        response={"result": "1\tdef add(a, b):"},
+                    )
+                )
+            ],
+        ),
+        types.Content(role="model", parts=[types.Part(text="### Summary\n\nLooks good.", thought_signature=sig)]),
+    ]
+
+    saved_path = s.save_messages()
+    assert saved_path == s.dir / "messages.json"
+    assert not list(s.dir.glob("*.tmp"))
+
+    loaded = Session.load_messages(s.dir)
+    assert loaded == s.messages
+    assert isinstance(loaded[1].parts[1].thought_signature, bytes)
+    assert loaded[1].parts[1].thought_signature == sig
+    assert isinstance(loaded[3].parts[0].thought_signature, bytes)
+    assert loaded[3].parts[0].thought_signature == sig
+
+
+def test_atomic_save_preserves_previous_file_on_replace_failure(tmp_path: Path, workspace: Path, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    s = Session(id="s_atomic", workspace=workspace, title="atomic")
+    s.messages = [types.Content(role="user", parts=[types.Part.from_text(text="first")])]
+    path = s.save_messages()
+    original_bytes = path.read_bytes()
+
+    s.messages.append(types.Content(role="model", parts=[types.Part.from_text(text="second")]))
+    with patch.object(os, "replace", side_effect=OSError("disk full")):
+        with pytest.raises(OSError, match="disk full"):
+            s.save_messages()
+
+    assert path.read_bytes() == original_bytes
+    assert not list(s.dir.glob("*.tmp"))
+
+
+def test_run_turn_saves_after_multi_step_turn(tmp_path: Path, workspace: Path, quiet_ui: TerminalUI, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    s = Session(id="s_normal", workspace=workspace, title="normal")
+    sig = b"\x00\xab\xcd"
+    step = {"n": 0}
+
+    class FakeModels:
+        def generate_content_stream(self, model, contents, config):
+            step["n"] += 1
+            if step["n"] == 1:
+                fc = types.FunctionCall(id="c1", name="read_file", args={"path": "calc.py"})
+                yield _chunk(parts=[types.Part(function_call=fc, thought_signature=sig)])
+                yield _chunk(finish_reason="STOP")
+            else:
+                yield _chunk(parts=[types.Part(text="### Summary\n\nDefines `add`.", thought_signature=sig)])
+                yield _chunk(finish_reason="STOP")
+
+    with patch.object(loop_mod, "get_client", return_value=SimpleNamespace(models=FakeModels())):
+        loop_mod.run_turn(s, "Inspect calc.py", ui=quiet_ui)
+
+    assert (s.dir / "messages.json").exists()
+    loaded = Session.load_messages(s.dir)
+    assert loaded == s.messages
+    assert not _ends_with_unanswered_call(loaded)
+
+
+def test_mid_turn_crash_does_not_overwrite_saved_messages(tmp_path: Path, workspace: Path, quiet_ui: TerminalUI, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    s = Session(id="s_crash", workspace=workspace, title="crash")
+    s.messages = [
+        types.Content(role="user", parts=[types.Part.from_text(text="hi")]),
+        types.Content(role="model", parts=[types.Part.from_text(text="hello")]),
+    ]
+    path = s.save_messages()
+    before_text = path.read_text(encoding="utf-8")
+
+    class FakeModels:
+        def generate_content_stream(self, model, contents, config):
+            fc = types.FunctionCall(id="c1", name="read_file", args={"path": "calc.py"})
+            yield _chunk(parts=[types.Part(function_call=fc)])
+            yield _chunk(finish_reason="STOP")
+
+    with (
+        patch.object(loop_mod, "get_client", return_value=SimpleNamespace(models=FakeModels())),
+        patch.object(loop_mod, "run_tool", side_effect=RuntimeError("boom mid-turn")),
+    ):
+        with pytest.raises(RuntimeError, match="boom mid-turn"):
+            loop_mod.run_turn(s, "Read calc.py", ui=quiet_ui)
+
+    assert path.read_text(encoding="utf-8") == before_text
+    loaded = Session.load_messages(s.dir)
+    assert len(loaded) == 2
+    assert not _ends_with_unanswered_call(loaded)
+
+
+def test_early_stop_budget_exceeded_saves_messages(tmp_path: Path, workspace: Path, quiet_ui: TerminalUI, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    s = Session(id="s_budget", workspace=workspace, title="budget", spent_usd=loop_mod.SESSION_CAP_USD)
+
+    ret = loop_mod.run_turn(s, "Do work", ui=quiet_ui)
+    assert "budget_exceeded" in ret
+    loaded = Session.load_messages(s.dir)
+    assert loaded == s.messages
+    assert not _ends_with_unanswered_call(loaded)
+
+
+def test_early_stop_max_tokens_strips_dangling_function_call_and_saves(
+    tmp_path: Path, workspace: Path, quiet_ui: TerminalUI, monkeypatch
+):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    s = Session(id="s_maxtok", workspace=workspace, title="maxtok")
+
+    class FakeModels:
+        def generate_content_stream(self, model, contents, config):
+            fc = types.FunctionCall(id="c1", name="read_file", args={"path": "calc.py"})
+            yield _chunk(parts=[types.Part.from_text(text="Partial answer"), types.Part(function_call=fc)])
+            yield _chunk(finish_reason="MAX_TOKENS")
+
+    with patch.object(loop_mod, "get_client", return_value=SimpleNamespace(models=FakeModels())):
+        ret = loop_mod.run_turn(s, "Read calc.py", ui=quiet_ui)
+
+    assert "max_tokens" in ret
+    loaded = Session.load_messages(s.dir)
+    assert loaded == s.messages
+    assert not _ends_with_unanswered_call(loaded)
+    assert loaded[-1].role == "model"
+    assert [p.text for p in loaded[-1].parts] == ["Partial answer"]
+
+
+def test_early_stop_tool_call_limit_saves_messages(tmp_path: Path, workspace: Path, quiet_ui: TerminalUI, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    monkeypatch.setattr(loop_mod, "MAX_TOOL_CALLS_PER_TURN", 1)
+    s = Session(id="s_limit", workspace=workspace, title="limit")
+
+    class FakeModels:
+        def generate_content_stream(self, model, contents, config):
+            fc = types.FunctionCall(id="c1", name="read_file", args={"path": "calc.py"})
+            yield _chunk(parts=[types.Part(function_call=fc)])
+            yield _chunk(finish_reason="STOP")
+
+    with patch.object(loop_mod, "get_client", return_value=SimpleNamespace(models=FakeModels())):
+        ret = loop_mod.run_turn(s, "Read calc.py", ui=quiet_ui)
+
+    assert "tool_call_limit" in ret
+    loaded = Session.load_messages(s.dir)
+    assert loaded == s.messages
+    assert not _ends_with_unanswered_call(loaded)
+    assert loaded[-1].role == "user"
+    assert loaded[-1].parts[0].function_response.name == "read_file"
+
+
+def test_load_into_new_session_and_continue_turn(tmp_path: Path, workspace: Path, quiet_ui: TerminalUI, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    orig = Session(id="s_resume", workspace=workspace, title="resume")
+    sig = b"\x01\x02\xfe\xff"
+
+    class Turn1Models:
+        def generate_content_stream(self, model, contents, config):
+            yield _chunk(parts=[types.Part(text="Turn 1 reply", thought_signature=sig)])
+            yield _chunk(finish_reason="STOP")
+
+    with patch.object(loop_mod, "get_client", return_value=SimpleNamespace(models=Turn1Models())):
+        loop_mod.run_turn(orig, "First question", ui=quiet_ui)
+
+    loaded = Session(
+        id=orig.id,
+        workspace=orig.workspace,
+        title=orig.title,
+        messages=Session.load_messages(orig.dir),
+    )
+    assert loaded.messages == orig.messages
+
+    seen_contents = []
+
+    class Turn2Models:
+        def generate_content_stream(self, model, contents, config):
+            seen_contents.append(list(contents))
+            yield _chunk(parts=[types.Part(text="Turn 2 reply")])
+            yield _chunk(finish_reason="STOP")
+
+    with patch.object(loop_mod, "get_client", return_value=SimpleNamespace(models=Turn2Models())):
+        loop_mod.run_turn(loaded, "Follow-up question", ui=quiet_ui)
+
+    assert len(seen_contents) == 1
+    sent = seen_contents[0]
+    assert len(sent) == 3
+    assert sent[:2] == orig.messages
+    assert sent[2].role == "user"
+    assert sent[2].parts[0].text == "Follow-up question"
+    assert Session.load_messages(loaded.dir) == loaded.messages
+
+
+
+================================================
+FILE: tests/test_session_resume.py
+================================================
+"""Tests for load_session, CLI `resume <id>`, and in-CLI `/resume <id>`."""
+
+import shutil
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+import pytest
+from google.genai import types
+from rich.console import Console
+import opspilot.__main__ as main_mod
+import opspilot.loop as loop_mod
+import opspilot.session as session_mod
+from opspilot.session import Change, Session, load_session
+from opspilot.tools import apply_change
+from opspilot.ui import TerminalUI
+
+
+@pytest.fixture()
+def workspace(tmp_path: Path) -> Path:
+    """Create a tiny workspace for resume tests."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    return ws
+
+
+def _seed_saved_session(workspace: Path, session_id: str = "s_20261202_171525") -> Session:
+    s = Session(
+        id=session_id,
+        workspace=workspace,
+        title="fix add",
+        messages=[
+            types.Content(role="user", parts=[types.Part.from_text(text="Fix calc.py")]),
+            types.Content(role="model", parts=[types.Part.from_text(text="### Summary\n\nProposed c1.")]),
+        ],
+        changes={
+            "c1": Change("c1", "calc.py", "    return a - b", "    return a + b", "Fix addition", status="accepted"),
+        },
+        spent_usd=0.05,
+        pending_notes=["[review] c1 applied"],
+    )
+    s.save()
+    return s
+
+
+def test_load_session_and_reject_missing_or_traversal(tmp_path: Path, workspace: Path, monkeypatch):
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", sessions_dir)
+    saved = _seed_saved_session(workspace)
+
+    # Create a decoy meta.json outside SESSIONS_DIR to verify path-traversal rejection.
+    outside = tmp_path / "escape"
+    outside.mkdir()
+    (outside / "meta.json").write_text('{"id":"escape","workspace":"."}', encoding="utf-8")
+
+    loaded = load_session(saved.id)
+    assert loaded.id == saved.id
+    assert loaded.workspace == workspace
+    assert loaded.changes == saved.changes
+    assert loaded.messages == saved.messages
+    assert loaded.spent_usd == pytest.approx(0.05)
+
+    with pytest.raises(FileNotFoundError):
+        load_session("s_does_not_exist")
+    with pytest.raises(FileNotFoundError):
+        load_session("../escape")
+    with pytest.raises(FileNotFoundError):
+        load_session(".")
+
+
+def test_cli_resume_subcommand_without_workspace(tmp_path: Path, workspace: Path, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    saved = _seed_saved_session(workspace)
+
+    rec = Console(record=True, width=100)
+    monkeypatch.setattr(main_mod, "TerminalUI", lambda: TerminalUI(rec))
+
+    prompts = iter(["what did we change?", "/end"])
+    monkeypatch.setattr(TerminalUI, "prompt", lambda self: next(prompts))
+
+    seen = []
+
+    def fake_run_turn(session, user_text, ui=None):
+        seen.append((session.id, session.workspace, len(session.messages), session.spent_usd, user_text))
+        return "turn done"
+
+    monkeypatch.setattr(main_mod, "run_turn", fake_run_turn)
+    monkeypatch.setattr(sys, "argv", ["opspilot", "resume", saved.id])
+
+    main_mod.main()
+
+    output = rec.export_text()
+    assert "(resumed)" in output
+    assert "2 messages" in output
+    assert "1 changes" in output
+    assert seen == [(saved.id, workspace, 2, 0.05, "what did we change?")]
+
+
+def test_cli_default_start_without_subcommand_still_works(tmp_path: Path, workspace: Path, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    rec = Console(record=True, width=240)
+    monkeypatch.setattr(main_mod, "TerminalUI", lambda: TerminalUI(rec))
+    monkeypatch.setattr(TerminalUI, "prompt", lambda self: "/end")
+    monkeypatch.setattr(sys, "argv", ["opspilot", "--workspace", str(workspace)])
+
+    main_mod.main()
+
+    output = rec.export_text()
+    assert str(workspace.resolve()) in output
+    assert "Session ended." in output
+
+
+def test_missing_workspace_errors_on_cli_and_repl_resume(tmp_path: Path, workspace: Path, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    saved = _seed_saved_session(workspace)
+
+    # Delete workspace after saving session
+    shutil.rmtree(workspace)
+
+    # 1. CLI `resume <id>` exits 1 with clear error
+    rec_cli = Console(record=True, width=100)
+    monkeypatch.setattr(main_mod, "TerminalUI", lambda: TerminalUI(rec_cli))
+    monkeypatch.setattr(sys, "argv", ["opspilot", "resume", saved.id])
+    with pytest.raises(SystemExit) as exc:
+        main_mod.main()
+    assert exc.value.code == 1
+    assert "Workspace folder no longer exists" in rec_cli.export_text()
+
+    # 2. REPL `/resume <id>` prints error and keeps current session active
+    other_ws = tmp_path / "other_ws"
+    other_ws.mkdir()
+    rec_repl = Console(record=True, width=100)
+    monkeypatch.setattr(main_mod, "TerminalUI", lambda: TerminalUI(rec_repl))
+    prompts = iter([f"/resume {saved.id}", "still here", "/end"])
+    monkeypatch.setattr(TerminalUI, "prompt", lambda self: next(prompts))
+
+    seen_workspaces = []
+    monkeypatch.setattr(
+        main_mod,
+        "run_turn",
+        lambda session, user_text, ui=None: seen_workspaces.append(session.workspace) or "ok",
+    )
+    monkeypatch.setattr(sys, "argv", ["opspilot", "start", "--workspace", str(other_ws)])
+
+    main_mod.main()
+
+    assert "Workspace folder no longer exists" in rec_repl.export_text()
+    assert seen_workspaces == [other_ws.resolve()]
+
+
+def test_repl_resume_switches_session_and_shows_changes(tmp_path: Path, workspace: Path, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    saved = _seed_saved_session(workspace)
+
+    other_ws = tmp_path / "other_ws"
+    other_ws.mkdir()
+    rec = Console(record=True, width=100)
+    monkeypatch.setattr(main_mod, "TerminalUI", lambda: TerminalUI(rec))
+
+    prompts = iter([f"/resume {saved.id}", "/changes", "/end"])
+    monkeypatch.setattr(TerminalUI, "prompt", lambda self: next(prompts))
+    monkeypatch.setattr(sys, "argv", ["opspilot", "start", "--workspace", str(other_ws)])
+
+    main_mod.main()
+
+    output = rec.export_text()
+    assert "(resumed)" in output
+    assert "accepted c1 calc.py: Fix addition" in output
+
+
+def test_stale_change_protected_across_resume(tmp_path: Path, workspace: Path, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    s = Session(id="s_stale", workspace=workspace, title="stale")
+    s.changes["c1"] = Change(
+        "c1",
+        "calc.py",
+        "    return a - b",
+        "    return a + b",
+        "Fix addition",
+        status="pending",
+    )
+    s.save()
+
+    # Hand-edit the file between sessions
+    manual_content = "def add(a, b):\n    return a * b\n"
+    (workspace / "calc.py").write_text(manual_content, encoding="utf-8")
+
+    resumed = load_session("s_stale")
+    msg = apply_change(resumed, "c1")
+    assert "stale" in msg
+    assert resumed.changes["c1"].status == "failed"
+    assert (workspace / "calc.py").read_text(encoding="utf-8") == manual_content
+
+
+def test_session_cap_continues_across_resume(tmp_path: Path, workspace: Path, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    s = Session(
+        id="s_cap",
+        workspace=workspace,
+        title="cap",
+        spent_usd=loop_mod.SESSION_CAP_USD,
+    )
+    s.save()
+
+    resumed = load_session("s_cap")
+    assert resumed.spent_usd == pytest.approx(loop_mod.SESSION_CAP_USD)
+
+    ui = TerminalUI(Console(quiet=True))
+    ret = loop_mod.run_turn(resumed, "Continue working", ui=ui)
+    assert "budget_exceeded" in ret
+
+
+
+================================================
+FILE: tests/test_session_state.py
+================================================
+"""Tests for changes.json and meta.json persistence across turns and reviews."""
+
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+import pytest
+from google.genai import types
+from rich.console import Console
+import opspilot.__main__ as main_mod
+import opspilot.loop as loop_mod
+import opspilot.session as session_mod
+from opspilot.session import Change, Session
+from opspilot.tools import apply_change, reject_change
+from opspilot.ui import TerminalUI
+
+
+@pytest.fixture()
+def workspace(tmp_path: Path) -> Path:
+    """Create a tiny workspace for session state tests."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    return ws
+
+
+@pytest.fixture()
+def quiet_ui() -> TerminalUI:
+    return TerminalUI(Console(quiet=True))
+
+
+def _usage(prompt_tokens: int = 1000, output_tokens: int = 200) -> types.GenerateContentResponseUsageMetadata:
+    return types.GenerateContentResponseUsageMetadata(
+        prompt_token_count=prompt_tokens,
+        candidates_token_count=output_tokens,
+        total_token_count=prompt_tokens + output_tokens,
+    )
+
+
+def _chunk(parts=None, finish_reason=None):
+    content = types.Content(role="model", parts=parts) if parts is not None else None
+    return SimpleNamespace(
+        usage_metadata=_usage(),
+        candidates=[SimpleNamespace(finish_reason=finish_reason, content=content)],
+    )
+
+
+def test_changes_and_meta_round_trip(tmp_path: Path, workspace: Path, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    s = Session(
+        id="s_state_rt",
+        workspace=workspace,
+        title="state roundtrip",
+        messages=[types.Content(role="user", parts=[types.Part.from_text(text="hi")])],
+        changes={
+            "c1": Change("c1", "calc.py", "a - b", "a + b", "Fix add", status="pending"),
+            "c2": Change("c2", "a.py", "", "x = 1\n", "New file", status="accepted"),
+            "c3": Change("c3", "b.py", "old", "new", "Cleanup", status="rejected", note="keep old"),
+        },
+        spent_usd=0.1234,
+        pending_notes=["[review] c2 applied", "[review] c3 rejected: keep old"],
+    )
+
+    s.save()
+    assert (s.dir / "changes.json").exists()
+    assert (s.dir / "meta.json").exists()
+    assert (s.dir / "messages.json").exists()
+    assert not list(s.dir.glob("*.tmp"))
+
+    loaded = Session.load(s.id)
+    assert loaded.id == s.id
+    assert loaded.workspace == s.workspace
+    assert loaded.title == s.title
+    assert loaded.spent_usd == pytest.approx(0.1234)
+    assert loaded.pending_notes == ["[review] c2 applied", "[review] c3 rejected: keep old"]
+    assert loaded.changes == s.changes
+    assert loaded.messages == s.messages
+
+
+def test_propose_accept_quit_resume_shows_accepted(tmp_path: Path, workspace: Path, quiet_ui: TerminalUI, monkeypatch):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    orig = Session(id="s_accept_resume", workspace=workspace, title="accept test")
+    step = {"n": 0}
+
+    class FakeModels:
+        def generate_content_stream(self, model, contents, config):
+            step["n"] += 1
+            if step["n"] == 1:
+                fc = types.FunctionCall(
+                    id="call_1",
+                    name="propose_edit",
+                    args={
+                        "path": "calc.py",
+                        "old_text": "    return a - b",
+                        "new_text": "    return a + b",
+                        "reason": "Fix addition",
+                    },
+                )
+                yield _chunk(parts=[types.Part(function_call=fc)])
+                yield _chunk(finish_reason="STOP")
+            else:
+                yield _chunk(parts=[types.Part(text="### Summary\n\nProposed c1.")])
+                yield _chunk(finish_reason="STOP")
+
+    with patch.object(loop_mod, "get_client", return_value=SimpleNamespace(models=FakeModels())):
+        loop_mod.run_turn(orig, "Fix calc.py", ui=quiet_ui)
+
+    assert orig.spent_usd > 0
+    assert (orig.dir / "changes.json").exists()
+    assert (orig.dir / "meta.json").exists()
+
+    msg = apply_change(orig, "c1")
+    assert msg == "c1 applied"
+    orig.pending_notes.append(f"[review] {msg}")
+    orig.save_state()
+
+    resumed = Session.load(orig.id)
+    assert resumed.changes["c1"].status == "accepted"
+    assert resumed.spent_usd == pytest.approx(orig.spent_usd)
+    assert "[review] c1 applied" in resumed.pending_notes
+    assert "return a + b" in (workspace / "calc.py").read_text(encoding="utf-8")
+
+    rec = Console(record=True, width=100)
+    TerminalUI(rec).show_changes(resumed.changes)
+    rendered = rec.export_text()
+    assert "accepted c1 calc.py: Fix addition" in rendered
+
+
+def test_reject_quit_resume_delivers_pending_note_next_turn(
+    tmp_path: Path, workspace: Path, quiet_ui: TerminalUI, monkeypatch
+):
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", tmp_path / "sessions")
+    orig = Session(id="s_reject_resume", workspace=workspace, title="reject test")
+    orig.changes["c1"] = Change(
+        "c1",
+        "calc.py",
+        "def add(a, b):\n    return a - b",
+        "def sum_nums(a, b):\n    return a + b",
+        "Rename and fix",
+    )
+    orig.spent_usd = 0.01
+    orig.save()
+
+    msg = reject_change(orig, "c1", "keep old signature")
+    assert msg == "c1 rejected"
+    orig.pending_notes.append(f"[review] {msg}: keep old signature")
+    orig.save_state()
+
+    resumed = Session.load(orig.id)
+    assert resumed.changes["c1"].status == "rejected"
+    assert resumed.changes["c1"].note == "keep old signature"
+    assert resumed.pending_notes == ["[review] c1 rejected: keep old signature"]
+
+    seen_contents = []
+
+    class NextTurnModels:
+        def generate_content_stream(self, model, contents, config):
+            seen_contents.append(list(contents))
+            yield _chunk(parts=[types.Part(text="### Summary\n\nUnderstood.")])
+            yield _chunk(finish_reason="STOP")
+
+    with patch.object(loop_mod, "get_client", return_value=SimpleNamespace(models=NextTurnModels())):
+        loop_mod.run_turn(resumed, "Try again without renaming", ui=quiet_ui)
+
+    assert len(seen_contents) == 1
+    first_user_texts = [p.text for p in seen_contents[0][0].parts if p.text]
+    assert "[review] c1 rejected: keep old signature" in first_user_texts
+    assert "Try again without renaming" in first_user_texts
+
+    reloaded_meta = Session.load_meta(resumed.dir)
+    assert reloaded_meta["pending_notes"] == []
+    assert reloaded_meta["spent_usd"] > 0.01
+
+
+def test_cli_accept_and_reject_persist_immediately(tmp_path: Path, workspace: Path, monkeypatch):
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setattr(session_mod, "SESSIONS_DIR", sessions_dir)
+
+    prompts = iter([
+        "Propose fixes",
+        "/accept c1",
+        "/reject c2 not needed",
+        "/end",
+    ])
+
+    def fake_run_turn(session, user_text, ui=None):
+        session.changes["c1"] = Change("c1", "calc.py", "    return a - b", "    return a + b", "Fix add")
+        session.changes["c2"] = Change("c2", "calc.py", "def add(a, b):", "def add(a: int, b: int):", "Add types")
+        session.spent_usd += 0.005
+        session.save()
+        return "turn done"
+
+    monkeypatch.setattr(TerminalUI, "prompt", lambda self: next(prompts))
+    monkeypatch.setattr(main_mod, "run_turn", fake_run_turn)
+    monkeypatch.setattr(sys, "argv", ["opspilot", "start", "--workspace", str(workspace), "--title", "cli test"])
+
+    main_mod.main()
+
+    session_dirs = [p for p in sessions_dir.iterdir() if p.is_dir()]
+    assert len(session_dirs) == 1
+    loaded = Session.load(session_dirs[0].name)
+    assert loaded.changes["c1"].status == "accepted"
+    assert loaded.changes["c2"].status == "rejected"
+    assert loaded.changes["c2"].note == "not needed"
+    assert loaded.spent_usd == pytest.approx(0.005)
+    assert loaded.pending_notes == [
+        "[review] c1 applied",
+        "[review] c2 rejected: not needed",
+    ]
+
 
