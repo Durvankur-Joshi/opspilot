@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opspilot"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["google-genai>=1.0", "jsonschema>=4", "rich>=13", "python-dotenv>=1"]
+
+[project.scripts]
+opspilot = "opspilot.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["opspilot*"]
+
+[tool.setuptools.package-data]
+opspilot = ["prompts/*.md"]

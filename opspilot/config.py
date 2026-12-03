@@ -2,18 +2,19 @@
 
 from pathlib import Path
 
-MODEL = "gemini-4-hydrogen"
+MODEL = "gemini-3.5-flash-lite"
 THINKING_LEVEL = "MEDIUM"   
 MAX_OUTPUT_TOKENS = 65_536
 TURN_CAP_USD = 5.00
 SESSION_CAP_USD = 25.00
 MAX_TOOL_CALLS_PER_TURN = 60
-MAX_TOOL_RESULT_CHARS = 20_000
+MAX_TOOL_RESULT_CHARS = 8_000
+DEFAULT_READ_LIMIT = 200
 
-# Gemini 3.8 Flash Paid Tier prices, USD per 1M tokens (intro through Dec 2026; $0 on Free Tier).
+# Gemini 4 Hydrogen Paid Tier prices, USD per 1M tokens ($0 on Free Tier).
 # Note: thinking tokens are billed at PRICE_OUT.
-PRICE_IN, PRICE_OUT = 0.75, 3.75
-PRICE_CACHE_READ = 0.075       # implicit context caching: 90% discount on Gemini 3
+PRICE_IN, PRICE_OUT = 1.50, 7.50
+PRICE_CACHE_READ = 0.075       # implicit context caching: 95% discount on Gemini 4
 
 SESSIONS_DIR = Path(__file__).resolve().parent / "sessions"
 

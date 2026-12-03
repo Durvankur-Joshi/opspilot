@@ -7,6 +7,7 @@ from ..config import (
     BLOCKED_NAMES,
     BLOCKED_PREFIXES,
     BLOCKED_SUFFIXES,
+    DEFAULT_READ_LIMIT,
     MAX_TOOL_RESULT_CHARS,
 )
 
@@ -15,19 +16,27 @@ class ToolError(Exception):
     """Raised when a tool call is invalid or blocked by guardrails."""
 
 
-def is_blocked(root: Path, p: Path) -> bool:
-    """Return True if p touches a blocked directory or sensitive file inside root."""
-    rel_parts = p.relative_to(root).parts
-    if any(part in BLOCKED_DIRS for part in rel_parts):
+def is_blocked_parts(parts: tuple[str, ...]) -> bool:
+    """Return True if path parts touch a blocked directory or sensitive file."""
+    if not parts:
+        return False
+    if any(part in BLOCKED_DIRS for part in parts):
         return True
-    name = p.name.lower()
-    if p.name in BLOCKED_NAMES or p.suffix.lower() in BLOCKED_SUFFIXES:
+    raw_name = parts[-1]
+    name = raw_name.lower()
+    suffix = Path(raw_name).suffix.lower()
+    if raw_name in BLOCKED_NAMES or suffix in BLOCKED_SUFFIXES:
         return True
     if name.startswith(BLOCKED_PREFIXES):
         return True
     if name.startswith(".env.") and name != ".env.example":
         return True
     return False
+
+
+def is_blocked(root: Path, p: Path) -> bool:
+    """Return True if p touches a blocked directory or sensitive file inside root."""
+    return is_blocked_parts(p.relative_to(root).parts)
 
 
 def safe_path(session, rel: str) -> Path:
@@ -62,7 +71,7 @@ def list_files(session, path: str = ".", pattern: str = "*") -> str:
     return clip("\n".join(sorted(hits)[:2000]) or "(no files)")
 
 
-def read_file(session, path: str, offset: int = 1, limit: int = 400) -> str:
+def read_file(session, path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT) -> str:
     """Read a text file with 1-based line numbers using offset and limit."""
     if offset < 1 or limit < 1:
         raise ToolError("offset and limit must be >= 1")

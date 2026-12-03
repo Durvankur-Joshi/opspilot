@@ -4,6 +4,7 @@ import argparse
 import json
 import time
 from pathlib import Path
+from dotenv import load_dotenv
 from .loop import run_turn
 from .session import Session, list_sessions
 from .tools import apply_change, reject_change
@@ -42,6 +43,8 @@ def _reload_after_error(session: Session, ui: TerminalUI) -> Session:
 
 def main() -> None:
     """Run the interactive OpsPilot CLI session."""
+    load_dotenv(Path.cwd() / ".env")
+    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
     parser = argparse.ArgumentParser(prog="opspilot", description="OpsPilot agent CLI")
     parser.add_argument("action", nargs="?", choices=["start", "resume", "sessions"], default="start")
     parser.add_argument("session_id", nargs="?", default=None, help="Session ID to resume")

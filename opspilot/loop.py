@@ -3,9 +3,11 @@
 import json
 import re
 import subprocess
+import time
 from pathlib import Path
+from dotenv import load_dotenv
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 import jsonschema
 from .budget import cost_of
 from .config import (
@@ -39,10 +41,21 @@ _STOP_FINISH_REASONS = {
 _client = None
 
 
+MAX_RETRIES = 4
+
+
+def _retry_wait(e) -> float:
+    """Extract server-suggested retry delay from a 429 error, or default to 20s."""
+    m = re.search(r"retry in ([\d.]+)s", str(e), re.IGNORECASE)
+    return float(m.group(1)) + 1.0 if m else 20.0
+
+
 def get_client() -> genai.Client:
     """Create the Gemini API client on first use (reads GEMINI_API_KEY / GOOGLE_API_KEY)."""
     global _client
     if _client is None:
+        load_dotenv(Path.cwd() / ".env")
+        load_dotenv(Path(__file__).resolve().parent.parent / ".env")
         _client = genai.Client()
     return _client
 
@@ -119,10 +132,27 @@ def _parse_args(raw_args) -> dict:
         return {}
 
 
+def compact_old_results(messages, keep_last: int = 6, min_chars: int = 500) -> None:
+    """Replace large tool outputs in older turns to reduce repeated token usage."""
+    old = messages[:-keep_last] if keep_last > 0 else messages
+    for m in old:
+        if m.role == "model":
+            continue
+        for p in m.parts or []:
+            fr = p.function_response
+            if (
+                fr
+                and isinstance(fr.response, dict)
+                and len(str(fr.response.get("result", ""))) > min_chars
+            ):
+                fr.response = {"result": "[old output removed to save tokens; re-read if needed]"}
+
+
 def run_turn(session, user_text: str, ui: TerminalUI | None = None) -> str:
     """One turn: loop until Gemini stops calling tools, or a guardrail stops it."""
     ui = ui or TerminalUI()
     ui.start_turn()
+    compact_old_results(session.messages)
 
     parts = [types.Part.from_text(text=n) for n in session.pending_notes]
     parts.append(types.Part.from_text(text=user_text))
@@ -143,38 +173,47 @@ def run_turn(session, user_text: str, ui: TerminalUI | None = None) -> str:
         if turn_cost >= TURN_CAP_USD or session.spent_usd >= SESSION_CAP_USD:
             return _stop(session, "budget_exceeded", turn_cost, ui)
 
-        model_parts: list[types.Part] = []
-        finish_reason = None
-        usage_metadata = None
+        for attempt in range(MAX_RETRIES + 1):
+            model_parts: list[types.Part] = []
+            finish_reason = None
+            usage_metadata = None
 
-        status = ui.thinking("Thinking...")
-        status.start()
-        thinking_active = True
-        stream = ui.response_stream()
-        try:
-            for chunk in get_client().models.generate_content_stream(
-                model=MODEL,
-                contents=session.messages,
-                config=config,
-            ):
-                if chunk.usage_metadata:
-                    usage_metadata = chunk.usage_metadata
-                if chunk.candidates:
-                    cand = chunk.candidates[0]
-                    if cand.finish_reason:
-                        finish_reason = cand.finish_reason
-                    if cand.content and cand.content.parts:
-                        for part in cand.content.parts:
-                            if part.text and not part.thought:
-                                if thinking_active:
-                                    status.stop()
-                                    thinking_active = False
-                                stream.append(part.text)
-                            _append_model_part(model_parts, part)
-        finally:
-            if thinking_active:
-                status.stop()
-            stream.finish()
+            try:
+                status = ui.thinking("Thinking...")
+                status.start()
+                thinking_active = True
+                stream = ui.response_stream()
+                try:
+                    for chunk in get_client().models.generate_content_stream(
+                        model=MODEL,
+                        contents=session.messages,
+                        config=config,
+                    ):
+                        if chunk.usage_metadata:
+                            usage_metadata = chunk.usage_metadata
+                        if chunk.candidates:
+                            cand = chunk.candidates[0]
+                            if cand.finish_reason:
+                                finish_reason = cand.finish_reason
+                            if cand.content and cand.content.parts:
+                                for part in cand.content.parts:
+                                    if part.text and not part.thought:
+                                        if thinking_active:
+                                            status.stop()
+                                            thinking_active = False
+                                        stream.append(part.text)
+                                    _append_model_part(model_parts, part)
+                finally:
+                    if thinking_active:
+                        status.stop()
+                    stream.finish()
+                break
+            except errors.ClientError as e:
+                if getattr(e, "code", None) != 429 or attempt == MAX_RETRIES:
+                    raise
+                wait = _retry_wait(e)
+                ui.show_info(f"Rate limited. Waiting {wait:.0f}s then retrying...")
+                time.sleep(wait)
 
         cost = cost_of(usage_metadata)
         turn_cost += cost
