@@ -24,3 +24,11 @@ BLOCKED_PREFIXES = ("credentials",)
 BLOCKED_DIRS = {".git", "node_modules", "__pycache__", ".venv"}
 ALLOWED_CHECKS = {"pytest", "ruff", "git"}          # first word of a run_check command
 ALLOWED_GIT = {"status", "diff", "log", "show"}
+
+VERIFY_MAX_BYTES = 200 * 1024 * 1024
+VERIFY_TIMEOUT_SECONDS = 120
+VERIFY_MAX_ISOLATE_CHANGES = 5
+
+REVIEW_MAX_LINES_CHANGED = 200
+REVIEW_MAX_DIFF_CHARS = 3_000
+REVIEW_MAX_OUTPUT_TOKENS = 1_024

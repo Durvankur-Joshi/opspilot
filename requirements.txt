@@ -1,4 +1,6 @@
+fastapi>=0.115
 google-genai>=1.0
 jsonschema>=4
 python-dotenv>=1.0
 rich>=13
+uvicorn>=0.30

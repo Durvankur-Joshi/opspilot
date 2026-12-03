@@ -18,6 +18,7 @@ from .config import (
     THINKING_LEVEL,
     TURN_CAP_USD,
 )
+from .reviewer import format_revision_feedback, review_pending_changes
 from .tools import DISPATCH, GEMINI_TOOLS, SCHEMA_BY_NAME, ToolError
 from .ui import TerminalUI
 
@@ -148,7 +149,13 @@ def compact_old_results(messages, keep_last: int = 6, min_chars: int = 500) -> N
                 fr.response = {"result": "[old output removed to save tokens; re-read if needed]"}
 
 
-def run_turn(session, user_text: str, ui: TerminalUI | None = None) -> str:
+def run_turn(
+    session,
+    user_text: str,
+    ui: TerminalUI | None = None,
+    auto_review: bool = False,
+    auto_revise: bool = False,
+) -> str:
     """One turn: loop until Gemini stops calling tools, or a guardrail stops it."""
     ui = ui or TerminalUI()
     ui.start_turn()
@@ -160,6 +167,9 @@ def run_turn(session, user_text: str, ui: TerminalUI | None = None) -> str:
     _add_user_parts(session, parts)
 
     turn_cost, tool_calls = 0.0, 0
+    reviewed = False
+    revised = False
+    last_verify_text = ""
     session.audit("turn", user_chars=len(user_text))
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM,
@@ -238,6 +248,36 @@ def run_turn(session, user_text: str, ui: TerminalUI | None = None) -> str:
 
         calls = [p.function_call for p in model_parts if p.function_call]
         if not calls:
+            pending = [c.id for c in session.changes.values() if c.status == "pending"]
+            if auto_review and not reviewed and pending:
+                reviewed = True
+                with ui.thinking("Reviewing pending changes..."):
+                    report = review_pending_changes(
+                        session,
+                        user_text,
+                        verification_text=last_verify_text,
+                        client=get_client(),
+                    )
+                if report.layer_b is not None:
+                    turn_cost += report.layer_b.cost_usd
+                ui.show_review(report)
+                if (
+                    auto_revise
+                    and not revised
+                    and report.layer_b is not None
+                    and report.layer_b.verdict in ("caution", "block")
+                ):
+                    revised = True
+                    ui.show_info(
+                        f"Reviewer verdict '{report.layer_b.verdict}': sending concerns back "
+                        "to executor for 1 revision round..."
+                    )
+                    _add_user_parts(
+                        session,
+                        [types.Part.from_text(text=format_revision_feedback(report))],
+                    )
+                    continue
+
             session.save()
             pending = [c.id for c in session.changes.values() if c.status == "pending"]
             ui.turn_footer(turn_cost, session.spent_usd, pending)
@@ -250,7 +290,10 @@ def run_turn(session, user_text: str, ui: TerminalUI | None = None) -> str:
             with ui.thinking(f"Running {fc.name}..."):
                 res = run_tool(session, fc)
             results.append(res)
-            ui.tool_call(fc.name, _parse_args(fc.args), res.function_response.response)
+            payload = res.function_response.response
+            if fc.name == "verify_changes" and isinstance(payload, dict) and "result" in payload:
+                last_verify_text = str(payload["result"])
+            ui.tool_call(fc.name, _parse_args(fc.args), payload)
         session.messages.append(types.Content(role="user", parts=results))
 
         if tool_calls >= MAX_TOOL_CALLS_PER_TURN:

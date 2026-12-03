@@ -10,6 +10,7 @@ from .changes import (
 )
 from .checks import run_check
 from .files import ToolError, clip, list_files, read_file, safe_path, search
+from .verify import VerificationReport, run_verification, verify_changes
 
 
 def _tool(name: str, description: str, props: dict, required: list[str]) -> dict:
@@ -67,6 +68,14 @@ TOOL_SCHEMAS = [
         {"command": _S},
         ["command"],
     ),
+    _tool(
+        "verify_changes",
+        "Test all pending proposals in a throwaway copy of the workspace using pytest, "
+        "comparing against a baseline run to classify Fixed, Newly broken, Still failing, "
+        "and Unchanged tests. Leaves the real workspace untouched.",
+        {"test_path": _S},
+        [],
+    ),
 ]
 
 TOOL_DECLARATIONS = [
@@ -87,6 +96,7 @@ DISPATCH = {
     "propose_edit": propose_edit,
     "propose_new_file": propose_new_file,
     "run_check": run_check,
+    "verify_changes": verify_changes,
 }
 
 SCHEMA_BY_NAME = {t["name"]: t["parameters_json_schema"] for t in TOOL_SCHEMAS}
@@ -98,6 +108,7 @@ __all__ = [
     "TOOL_DECLARATIONS",
     "TOOL_SCHEMAS",
     "ToolError",
+    "VerificationReport",
     "apply_change",
     "clip",
     "diff_of",
@@ -107,6 +118,8 @@ __all__ = [
     "read_file",
     "reject_change",
     "run_check",
+    "run_verification",
     "safe_path",
     "search",
+    "verify_changes",
 ]

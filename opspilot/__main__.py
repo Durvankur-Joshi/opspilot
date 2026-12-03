@@ -1,13 +1,15 @@
 """CLI entry point for the OpsPilot agent."""
 
 import argparse
+import inspect
 import json
 import time
 from pathlib import Path
 from dotenv import load_dotenv
 from .loop import run_turn
+from .reviewer import format_revision_feedback, review_pending_changes
 from .session import Session, list_sessions
-from .tools import apply_change, reject_change
+from .tools import ToolError, apply_change, reject_change, run_verification
 from .ui import TerminalUI
 
 
@@ -41,19 +43,60 @@ def _reload_after_error(session: Session, ui: TerminalUI) -> Session:
         return session
 
 
+def _call_run_turn(
+    session: Session,
+    user_text: str,
+    ui: TerminalUI,
+    auto_review: bool,
+    auto_revise: bool,
+) -> str:
+    """Invoke run_turn, staying compatible with 3-arg test mocks."""
+    params = inspect.signature(run_turn).parameters
+    if "auto_review" in params:
+        return run_turn(
+            session,
+            user_text,
+            ui=ui,
+            auto_review=auto_review,
+            auto_revise=auto_revise,
+        )
+    return run_turn(session, user_text, ui=ui)
+
+
 def main() -> None:
     """Run the interactive OpsPilot CLI session."""
     load_dotenv(Path.cwd() / ".env")
     load_dotenv(Path(__file__).resolve().parent.parent / ".env")
     parser = argparse.ArgumentParser(prog="opspilot", description="OpsPilot agent CLI")
-    parser.add_argument("action", nargs="?", choices=["start", "resume", "sessions"], default="start")
+    parser.add_argument(
+        "action",
+        nargs="?",
+        choices=["start", "resume", "sessions", "web"],
+        default="start",
+    )
     parser.add_argument("session_id", nargs="?", default=None, help="Session ID to resume")
     parser.add_argument("--workspace", default=None, help="Path to target workspace (required for start)")
     parser.add_argument("--title", default="", help="Optional session title")
+    parser.add_argument("--port", type=int, default=8000, help="Port for local Web UI (web action)")
+    parser.add_argument(
+        "--auto-revise",
+        action="store_true",
+        help="Send caution/block review verdicts back to the executor for one revision round",
+    )
     ns = parser.parse_args()
 
     ui = TerminalUI()
-    if ns.action == "sessions":
+    if ns.action == "web":
+        if ns.session_id is not None:
+            parser.error(f"unexpected argument for 'web': {ns.session_id}")
+        if ns.workspace is not None:
+            parser.error("--workspace is not used with 'web'; select or create workspaces in the browser")
+        from .web import run_server
+
+        ui.show_info(f"Starting OpsPilot Web UI at http://127.0.0.1:{ns.port}")
+        run_server(port=ns.port)
+        return
+    elif ns.action == "sessions":
         if ns.session_id is not None:
             parser.error(f"unexpected argument for 'sessions': {ns.session_id}")
         if ns.workspace is not None:
@@ -81,6 +124,8 @@ def main() -> None:
         s = Session(id=time.strftime("s_%Y%m%d_%H%M%S"), workspace=ws, title=ns.title)
         ui.banner(s)
 
+    last_user_task = ""
+    last_verify_text = ""
     while True:
         try:
             line = ui.prompt()
@@ -98,6 +143,52 @@ def main() -> None:
             ui.show_help()
         elif cmd == "/changes":
             ui.show_changes(s.changes)
+        elif cmd == "/verify":
+            if len(args) > 1:
+                ui.show_error("usage: /verify [test_path]")
+                continue
+            test_path = args[0] if args else ""
+            try:
+                with ui.thinking("Verifying pending changes in temp copy..."):
+                    report = run_verification(s, test_path=test_path)
+            except ToolError as e:
+                ui.show_error(str(e))
+                continue
+            ui.show_verification(report)
+            last_verify_text = report.format_text()
+        elif cmd == "/review":
+            if len(args) > 1 or (args and args[0] != "revise"):
+                ui.show_error("usage: /review [revise]")
+                continue
+            with ui.thinking("Reviewing pending changes..."):
+                report = review_pending_changes(
+                    s,
+                    last_user_task or s.title or "",
+                    verification_text=last_verify_text,
+                )
+            ui.show_review(report)
+            if report.tested_ids:
+                s.save_state()
+            if (
+                args == ["revise"]
+                and report.layer_b is not None
+                and report.layer_b.verdict in ("caution", "block")
+            ):
+                ui.show_info("Sending reviewer concerns to executor for 1 revision round...")
+                try:
+                    _call_run_turn(
+                        s,
+                        format_revision_feedback(report),
+                        ui=ui,
+                        auto_review=False,
+                        auto_revise=False,
+                    )
+                except KeyboardInterrupt:
+                    s = _reload_after_error(s, ui)
+                    ui.show_info("Revision interrupted; restored last saved state.")
+                except Exception as e:
+                    s = _reload_after_error(s, ui)
+                    ui.show_error(f"Revision failed ({type(e).__name__}: {e}). Restored last saved state.")
         elif cmd == "/accept":
             if not args:
                 ui.show_error("usage: /accept <ids...|all>")
@@ -137,8 +228,15 @@ def main() -> None:
                 s = loaded
                 ui.banner(s, resumed=True)
         else:
+            last_user_task = line
             try:
-                run_turn(s, line, ui=ui)
+                _call_run_turn(
+                    s,
+                    line,
+                    ui=ui,
+                    auto_review=True,
+                    auto_revise=ns.auto_revise,
+                )
             except KeyboardInterrupt:
                 s = _reload_after_error(s, ui)
                 ui.show_info("Turn interrupted; restored last saved state.")

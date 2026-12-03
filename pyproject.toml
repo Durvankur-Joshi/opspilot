@@ -6,7 +6,14 @@ build-backend = "setuptools.build_meta"
 name = "opspilot"
 version = "0.1.0"
 requires-python = ">=3.11"
-dependencies = ["google-genai>=1.0", "jsonschema>=4", "rich>=13", "python-dotenv>=1"]
+dependencies = [
+    "fastapi>=0.115",
+    "google-genai>=1.0",
+    "jsonschema>=4",
+    "python-dotenv>=1",
+    "rich>=13",
+    "uvicorn>=0.30",
+]
 
 [project.scripts]
 opspilot = "opspilot.__main__:main"
@@ -15,4 +22,4 @@ opspilot = "opspilot.__main__:main"
 include = ["opspilot*"]
 
 [tool.setuptools.package-data]
-opspilot = ["prompts/*.md"]
+opspilot = ["prompts/*.md", "web/*.html"]

@@ -1,0 +1,753 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>OpsPilot Web UI</title>
+<style>
+  :root {
+    --bg: #0f141b;
+    --panel: #161d27;
+    --panel-alt: #1c2532;
+    --border: #2a3545;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #38bdf8;
+    --green: #3fb950;
+    --red: #f85149;
+    --yellow: #d29922;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 14px;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { font-weight: 700; font-size: 16px; color: var(--accent); }
+  .local-pill {
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  select, input, textarea, button {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+  }
+  button { cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button.primary { background: #1f6feb; border-color: #388bfd; font-weight: 600; }
+  button.accept { background: #1a472a; border-color: var(--green); color: #aff5b4; }
+  button.reject { background: #4c1d24; border-color: var(--red); color: #ffdce0; }
+  .cost-meters {
+    margin-left: auto;
+    display: flex;
+    gap: 16px;
+    align-items: center;
+  }
+  .meter { width: 165px; }
+  .meter-label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 3px;
+  }
+  .meter-track {
+    height: 6px;
+    background: #0b0f14;
+    border-radius: 999px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+  }
+  .meter-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--accent);
+    transition: width 0.2s ease;
+  }
+  .new-session-bar {
+    display: none;
+    gap: 8px;
+    padding: 10px 16px;
+    background: var(--panel-alt);
+    border-bottom: 1px solid var(--border);
+    align-items: center;
+  }
+  .new-session-bar.open { display: flex; flex-wrap: wrap; }
+  .new-session-bar input[name="workspace"] { min-width: 300px; flex: 1; }
+  main {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1.15fr 1fr;
+    min-height: 0;
+  }
+  @media (max-width: 960px) {
+    main { grid-template-columns: 1fr; grid-template-rows: 1fr 1fr; }
+  }
+  .pane {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-right: 1px solid var(--border);
+  }
+  .pane:last-child { border-right: none; }
+  .pane-header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .tab-btn { background: transparent; border: 1px solid transparent; color: var(--muted); }
+  .tab-btn.active { background: var(--panel-alt); border-color: var(--border); color: var(--text); font-weight: 600; }
+  .scroll { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .msg {
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    white-space: pre-wrap;
+    word-break: break-word;
+    line-height: 1.45;
+  }
+  .msg.user { background: #132238; border-color: #264c7d; align-self: flex-end; max-width: 88%; }
+  .msg.assistant { background: var(--panel); }
+  .msg.info { font-size: 12px; color: var(--muted); background: transparent; border-style: dashed; }
+  .msg.error { border-color: var(--red); color: #ffb3b8; background: #2c1518; }
+  .tool-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 5px 10px;
+    border-radius: 6px;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+  }
+  .dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
+  .dot.ok { background: var(--green); }
+  .dot.err { background: var(--red); }
+  .tool-name { color: #d2a8ff; font-weight: 600; }
+  .composer {
+    padding: 10px 14px;
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .composer textarea { width: 100%; resize: vertical; min-height: 54px; }
+  .composer-actions { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .badge {
+    display: inline-block;
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+  }
+  .badge.pending { color: #f2cc60; border-color: var(--yellow); background: #2b2311; }
+  .badge.accepted, .badge.Fixed { color: #7ee787; border-color: var(--green); background: #12281a; }
+  .badge.rejected, .badge.failed, .badge.Newly-broken { color: #ffa198; border-color: var(--red); background: #2e1518; }
+  .badge.Could-not-verify, .badge.Still-failing { color: #f2cc60; border-color: var(--yellow); background: #2b2311; }
+  .badge.Not-verified, .badge.Unchanged, .badge.Tested { color: var(--muted); }
+  .change-card {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .change-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .change-path { font-family: var(--mono); color: var(--accent); font-weight: 600; }
+  .diff-box {
+    font-family: var(--mono);
+    font-size: 12px;
+    background: #0b0f14;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px;
+    overflow-x: auto;
+  }
+  .diff-line { white-space: pre; }
+  .diff-add { color: #7ee787; background: rgba(63, 185, 80, 0.12); }
+  .diff-del { color: #ffa198; background: rgba(248, 81, 73, 0.12); }
+  .diff-hunk { color: var(--accent); }
+  .note-box { font-size: 12px; padding: 6px 8px; border-radius: 6px; background: var(--panel-alt); border-left: 3px solid var(--yellow); }
+  .risk-box { font-size: 12px; padding: 6px 8px; border-radius: 6px; background: var(--panel-alt); border-left: 3px solid var(--red); }
+  .review-card {
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    background: var(--panel-alt);
+    font-size: 12px;
+  }
+  .audit-row {
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+  }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">OpsPilot</span>
+  <span class="local-pill">127.0.0.1 local</span>
+  <select id="sessionSelect" title="Select session"></select>
+  <button id="toggleNewBtn" type="button">+ New Session</button>
+  <button id="refreshSessionsBtn" type="button">Refresh</button>
+
+  <div class="cost-meters">
+    <div class="meter">
+      <div class="meter-label"><span>Turn</span><span id="turnCostText">$0.00 / $5.00</span></div>
+      <div class="meter-track"><div id="turnCostBar" class="meter-fill"></div></div>
+    </div>
+    <div class="meter">
+      <div class="meter-label"><span>Session</span><span id="sessionCostText">$0.00 / $25.00</span></div>
+      <div class="meter-track"><div id="sessionCostBar" class="meter-fill"></div></div>
+    </div>
+  </div>
+</header>
+
+<div id="newSessionBar" class="new-session-bar">
+  <input id="newWorkspace" name="workspace" placeholder="/path/to/workspace" />
+  <input id="newTitle" name="title" placeholder="Optional title" />
+  <button id="createSessionBtn" class="primary" type="button">Start Session</button>
+</div>
+
+<main>
+  <section class="pane">
+    <div class="pane-header">
+      <strong>Chat &amp; Activity</strong>
+      <span id="statusText" style="color: var(--muted); font-size: 12px; margin-left: auto;">Idle</span>
+    </div>
+    <div id="timeline" class="scroll">
+      <div class="msg info">Create or select a session to start working with OpsPilot.</div>
+    </div>
+    <div class="composer">
+      <textarea id="promptInput" placeholder="Ask OpsPilot to inspect, fix, or explain... (Enter to send, Shift+Enter for newline)"></textarea>
+      <div class="composer-actions">
+        <label style="font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 6px;">
+          <input id="autoReviseBox" type="checkbox" /> Auto-revise once on caution/block
+        </label>
+        <div style="display: flex; gap: 8px;">
+          <button id="endSessionBtn" type="button">End Session</button>
+          <button id="sendBtn" class="primary" type="button">Send</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="pane">
+    <div class="pane-header">
+      <button id="tabChangesBtn" class="tab-btn active" type="button">Changes</button>
+      <button id="tabAuditBtn" class="tab-btn" type="button">Audit</button>
+      <div id="changesToolbar" style="margin-left: auto; display: flex; gap: 6px;">
+        <button id="verifyBtn" type="button">Verify</button>
+        <button id="reviewBtn" type="button">Review</button>
+        <button id="acceptAllBtn" class="accept" type="button">Accept All</button>
+      </div>
+      <div id="auditToolbar" class="hidden" style="margin-left: auto;">
+        <button id="refreshAuditBtn" type="button">Refresh Audit</button>
+      </div>
+    </div>
+    <div id="changesPanel" class="scroll"></div>
+    <div id="auditPanel" class="scroll hidden"></div>
+  </section>
+</main>
+
+<script>
+const state = {
+  sessionId: null,
+  busy: false,
+  activeTab: "changes",
+  liveAssistantEl: null,
+  liveBuffer: "",
+};
+
+const el = (id) => document.getElementById(id);
+
+function fmtUsd(v) {
+  const n = Number(v || 0);
+  if (n <= 0) return "$0.00";
+  if (n < 0.01) return "$" + n.toFixed(4);
+  return "$" + n.toFixed(2);
+}
+
+function escapeHtml(s) {
+  return String(s)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function appendNode(node) {
+  const tl = el("timeline");
+  tl.appendChild(node);
+  tl.scrollTop = tl.scrollHeight;
+}
+
+function addMessage(kind, text) {
+  const d = document.createElement("div");
+  d.className = "msg " + kind;
+  d.textContent = text;
+  appendNode(d);
+  return d;
+}
+
+function addToolItem(ev) {
+  const d = document.createElement("div");
+  d.className = "tool-item";
+  const dot = document.createElement("span");
+  dot.className = "dot " + (ev.is_error ? "err" : "ok");
+  const name = document.createElement("span");
+  name.className = "tool-name";
+  name.textContent = ev.name;
+  const sum = document.createElement("span");
+  sum.textContent = ev.summary || "";
+  d.append(dot, name, sum);
+  if (ev.detail) d.title = ev.detail;
+  appendNode(d);
+}
+
+function addReviewSummary(report) {
+  if (!report || !report.layer_b) return;
+  const d = document.createElement("div");
+  d.className = "review-card";
+  const lb = report.layer_b;
+  const factsCount = (report.layer_a && report.layer_a.findings ? report.layer_a.findings.length : 0);
+  let html = `<strong>Reviewer Opinion (advice only):</strong> <span class="badge ${lb.verdict === "approve" ? "accepted" : "rejected"}">${escapeHtml(lb.verdict.toUpperCase())}</span> &middot; Layer A facts: ${factsCount}`;
+  if (lb.risks && lb.risks.length) {
+    html += "<ul style='margin:6px 0 0 18px;padding:0;'>" + lb.risks.map(
+      (r) => `<li><strong>[${escapeHtml(r.change_id)}] (${escapeHtml(r.severity)}/${escapeHtml(r.category)})</strong> ${escapeHtml(r.explanation)}</li>`
+    ).join("") + "</ul>";
+  }
+  d.innerHTML = html;
+  appendNode(d);
+}
+
+function updateCost(turnCost, turnCap, sessionCost, sessionCap) {
+  const tc = Number(turnCost || 0), tCap = Number(turnCap || 5);
+  const sc = Number(sessionCost || 0), sCap = Number(sessionCap || 25);
+  el("turnCostText").textContent = `${fmtUsd(tc)} / ${fmtUsd(tCap)}`;
+  el("sessionCostText").textContent = `${fmtUsd(sc)} / ${fmtUsd(sCap)}`;
+  el("turnCostBar").style.width = Math.min(100, (tc / Math.max(tCap, 0.0001)) * 100) + "%";
+  el("sessionCostBar").style.width = Math.min(100, (sc / Math.max(sCap, 0.0001)) * 100) + "%";
+}
+
+function renderDiff(diffText) {
+  const box = document.createElement("div");
+  box.className = "diff-box";
+  for (const line of String(diffText || "(empty diff)").split("\n")) {
+    const row = document.createElement("div");
+    row.className = "diff-line";
+    if (line.startsWith("+") && !line.startsWith("+++")) row.classList.add("diff-add");
+    else if (line.startsWith("-") && !line.startsWith("---")) row.classList.add("diff-del");
+    else if (line.startsWith("@@")) row.classList.add("diff-hunk");
+    row.textContent = line;
+    box.appendChild(row);
+  }
+  return box;
+}
+
+function renderChanges(data) {
+  const panel = el("changesPanel");
+  panel.innerHTML = "";
+  const items = (data && data.changes) || [];
+  if (!items.length) {
+    panel.innerHTML = '<div class="msg info">No proposed changes in this session yet.</div>';
+    return;
+  }
+  for (const c of items) {
+    const card = document.createElement("div");
+    card.className = "change-card";
+
+    const top = document.createElement("div");
+    top.className = "change-top";
+    const vClass = String(c.verification_badge || "Not verified").replaceAll(" ", "-");
+    top.innerHTML = `
+      <strong>${escapeHtml(c.id)}</strong>
+      <span class="change-path">${escapeHtml(c.path)}</span>
+      <span class="badge ${escapeHtml(c.status)}">${escapeHtml(c.status)}</span>
+      <span class="badge ${escapeHtml(vClass)}">${escapeHtml(c.verification_badge || "Not verified")}</span>
+    `;
+    card.appendChild(top);
+
+    const reason = document.createElement("div");
+    reason.style.color = "var(--muted)";
+    reason.textContent = c.reason + (c.note ? ` (${c.note})` : "");
+    card.appendChild(reason);
+
+    for (const f of c.layer_a_findings || []) {
+      const n = document.createElement("div");
+      n.className = "note-box";
+      n.textContent = `Fact (${f.check}): ${f.message}`;
+      card.appendChild(n);
+    }
+    for (const r of c.review_risks || []) {
+      const n = document.createElement("div");
+      n.className = "risk-box";
+      n.textContent = `Reviewer (${r.severity} / ${r.category}): ${r.explanation}`;
+      card.appendChild(n);
+    }
+
+    card.appendChild(renderDiff(c.diff));
+
+    if (c.status === "pending") {
+      const actions = document.createElement("div");
+      actions.style.display = "flex";
+      actions.style.gap = "8px";
+      actions.style.alignItems = "center";
+
+      const accBtn = document.createElement("button");
+      accBtn.className = "accept";
+      accBtn.textContent = "Accept";
+      accBtn.onclick = () => acceptChanges([c.id], false);
+
+      const reasonInput = document.createElement("input");
+      reasonInput.placeholder = "Rejection reason (optional)";
+      reasonInput.style.flex = "1";
+
+      const rejBtn = document.createElement("button");
+      rejBtn.className = "reject";
+      rejBtn.textContent = "Reject";
+      rejBtn.onclick = () => rejectChange(c.id, reasonInput.value);
+
+      actions.append(accBtn, reasonInput, rejBtn);
+      card.appendChild(actions);
+    }
+    panel.appendChild(card);
+  }
+}
+
+async function fetchJson(url, opts = {}) {
+  const resp = await fetch(url, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+  return data;
+}
+
+async function refreshSessions(selectId = null) {
+  const data = await fetchJson("/sessions");
+  const sel = el("sessionSelect");
+  sel.innerHTML = "";
+  if (!data.sessions.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "No sessions yet";
+    sel.appendChild(opt);
+    return;
+  }
+  for (const s of data.sessions) {
+    const opt = document.createElement("option");
+    opt.value = s.id;
+    opt.textContent = `${s.id} — ${s.title || s.workspace} (${s.status})`;
+    sel.appendChild(opt);
+  }
+  const target = selectId || state.sessionId || data.sessions[0].id;
+  if ([...sel.options].some((o) => o.value === target)) {
+    sel.value = target;
+    if (state.sessionId !== target) await loadSession(target);
+  }
+}
+
+async function loadSession(id) {
+  if (!id) return;
+  state.sessionId = id;
+  const data = await fetchJson(`/sessions/${encodeURIComponent(id)}`);
+  const s = data.session;
+  updateCost(s.turn_cost, s.turn_cap_usd, s.spent_usd, s.session_cap_usd);
+  const tl = el("timeline");
+  tl.innerHTML = "";
+  if (!data.messages.length) {
+    addMessage("info", `Session ${s.id} on ${s.workspace}`);
+  } else {
+    for (const m of data.messages) {
+      if (m.tools && m.tools.length) {
+        for (const t of m.tools) addToolItem({ name: t, summary: "", is_error: false });
+      }
+      if (m.text) addMessage(m.role === "user" ? "user" : "assistant", m.text);
+    }
+  }
+  renderChanges(data);
+  if (state.activeTab === "audit") await refreshAudit();
+}
+
+async function createSession() {
+  const workspace = el("newWorkspace").value.trim();
+  const title = el("newTitle").value.trim();
+  if (!workspace) return alert("Enter a workspace path.");
+  try {
+    const data = await fetchJson("/sessions", {
+      method: "POST",
+      body: JSON.stringify({ workspace, title }),
+    });
+    el("newSessionBar").classList.remove("open");
+    await refreshSessions(data.session.id);
+    await loadSession(data.session.id);
+  } catch (e) {
+    alert(e.message);
+  }
+}
+
+async function refreshChanges() {
+  if (!state.sessionId) return;
+  const data = await fetchJson(`/sessions/${encodeURIComponent(state.sessionId)}/changes`);
+  renderChanges(data);
+}
+
+async function refreshCost() {
+  if (!state.sessionId) return;
+  const c = await fetchJson(`/sessions/${encodeURIComponent(state.sessionId)}/cost`);
+  updateCost(c.turn_cost, c.turn_cap_usd, c.session_cost, c.session_cap_usd);
+}
+
+async function refreshAudit() {
+  if (!state.sessionId) return;
+  const data = await fetchJson(`/sessions/${encodeURIComponent(state.sessionId)}/audit`);
+  const panel = el("auditPanel");
+  panel.innerHTML = "";
+  if (!data.events.length) {
+    panel.innerHTML = '<div class="msg info">No audit events recorded yet.</div>';
+    return;
+  }
+  for (const ev of data.events) {
+    const row = document.createElement("div");
+    row.className = "audit-row";
+    row.textContent = JSON.stringify(ev);
+    panel.appendChild(row);
+  }
+}
+
+async function acceptChanges(ids, all) {
+  if (!state.sessionId || state.busy) return;
+  try {
+    const data = await fetchJson(`/sessions/${encodeURIComponent(state.sessionId)}/changes/accept`, {
+      method: "POST",
+      body: JSON.stringify({ ids, all }),
+    });
+    renderChanges(data);
+    for (const r of data.results || []) addMessage("info", r);
+  } catch (e) {
+    addMessage("error", e.message);
+  }
+}
+
+async function rejectChange(id, reason) {
+  if (!state.sessionId || state.busy) return;
+  try {
+    const data = await fetchJson(`/sessions/${encodeURIComponent(state.sessionId)}/changes/reject`, {
+      method: "POST",
+      body: JSON.stringify({ id, reason }),
+    });
+    renderChanges(data);
+    addMessage("info", data.result);
+  } catch (e) {
+    addMessage("error", e.message);
+  }
+}
+
+async function verifyChanges() {
+  if (!state.sessionId || state.busy) return;
+  el("statusText").textContent = "Verifying in temp copy...";
+  try {
+    const data = await fetchJson(`/sessions/${encodeURIComponent(state.sessionId)}/changes/verify`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    renderChanges(data);
+    if (data.verification) addMessage("info", `Verify (${data.verification.status}): ${data.verification.message}`);
+  } catch (e) {
+    addMessage("error", e.message);
+  } finally {
+    el("statusText").textContent = "Idle";
+  }
+}
+
+async function reviewChanges() {
+  if (!state.sessionId || state.busy) return;
+  el("statusText").textContent = "Reviewing pending changes...";
+  try {
+    const data = await fetchJson(`/sessions/${encodeURIComponent(state.sessionId)}/review`, {
+      method: "POST",
+    });
+    renderChanges(data);
+    if (data.review) addReviewSummary(data.review);
+    await refreshCost();
+  } catch (e) {
+    addMessage("error", e.message);
+  } finally {
+    el("statusText").textContent = "Idle";
+  }
+}
+
+async function sendMessage() {
+  if (!state.sessionId || state.busy) return;
+  const text = el("promptInput").value.trim();
+  if (!text) return;
+
+  state.busy = true;
+  el("sendBtn").disabled = true;
+  el("promptInput").value = "";
+  el("statusText").textContent = "Running...";
+  addMessage("user", text);
+  state.liveAssistantEl = null;
+  state.liveBuffer = "";
+
+  try {
+    const resp = await fetch(`/sessions/${encodeURIComponent(state.sessionId)}/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message: text,
+        auto_review: true,
+        auto_revise: el("autoReviseBox").checked,
+      }),
+    });
+    if (!resp.ok) {
+      const errData = await resp.json().catch(() => ({}));
+      throw new Error(errData.detail || `HTTP ${resp.status}`);
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let leftover = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      leftover += decoder.decode(value, { stream: true });
+      const parts = leftover.split("\n\n");
+      leftover = parts.pop() || "";
+      for (const block of parts) {
+        for (const line of block.split("\n")) {
+          if (!line.startsWith("data: ")) continue;
+          const ev = JSON.parse(line.slice(6));
+          handleSseEvent(ev);
+        }
+      }
+    }
+    await refreshChanges();
+    await refreshCost();
+    if (state.activeTab === "audit") await refreshAudit();
+  } catch (e) {
+    addMessage("error", e.message);
+  } finally {
+    state.busy = false;
+    el("sendBtn").disabled = false;
+    el("statusText").textContent = "Idle";
+  }
+}
+
+function handleSseEvent(ev) {
+  if (ev.type === "status") {
+    el("statusText").textContent = ev.message;
+  } else if (ev.type === "text_delta") {
+    if (!state.liveAssistantEl) {
+      state.liveAssistantEl = addMessage("assistant", "");
+    }
+    state.liveBuffer += ev.text;
+    state.liveAssistantEl.textContent = state.liveBuffer;
+    el("timeline").scrollTop = el("timeline").scrollHeight;
+  } else if (ev.type === "text_done") {
+    if (!state.liveAssistantEl) {
+      state.liveAssistantEl = addMessage("assistant", ev.text);
+    } else {
+      state.liveAssistantEl.textContent = ev.text;
+    }
+    state.liveAssistantEl = null;
+    state.liveBuffer = "";
+  } else if (ev.type === "tool_call") {
+    addToolItem(ev);
+  } else if (ev.type === "review") {
+    addReviewSummary(ev.report);
+  } else if (ev.type === "info") {
+    addMessage("info", ev.message);
+  } else if (ev.type === "error") {
+    addMessage("error", ev.message);
+  } else if (ev.type === "turn_footer") {
+    updateCost(ev.turn_cost, 5.0, ev.session_cost, 25.0);
+    if (ev.stopped_reason) {
+      addMessage("info", `Turn stopped: ${ev.stopped_reason}`);
+    }
+  }
+}
+
+el("toggleNewBtn").onclick = () => el("newSessionBar").classList.toggle("open");
+el("refreshSessionsBtn").onclick = () => refreshSessions();
+el("createSessionBtn").onclick = () => createSession();
+el("sessionSelect").onchange = (e) => loadSession(e.target.value);
+el("sendBtn").onclick = () => sendMessage();
+el("promptInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    sendMessage();
+  }
+});
+el("verifyBtn").onclick = () => verifyChanges();
+el("reviewBtn").onclick = () => reviewChanges();
+el("acceptAllBtn").onclick = () => acceptChanges([], true);
+el("refreshAuditBtn").onclick = () => refreshAudit();
+el("endSessionBtn").onclick = async () => {
+  if (!state.sessionId || state.busy) return;
+  const data = await fetchJson(`/sessions/${encodeURIComponent(state.sessionId)}/end`, { method: "POST" });
+  addMessage("info", `Session ended. Summary written to ${data.summary_path}`);
+  await refreshSessions(state.sessionId);
+};
+
+el("tabChangesBtn").onclick = () => {
+  state.activeTab = "changes";
+  el("tabChangesBtn").classList.add("active");
+  el("tabAuditBtn").classList.remove("active");
+  el("changesPanel").classList.remove("hidden");
+  el("auditPanel").classList.add("hidden");
+  el("changesToolbar").classList.remove("hidden");
+  el("auditToolbar").classList.add("hidden");
+};
+el("tabAuditBtn").onclick = async () => {
+  state.activeTab = "audit";
+  el("tabAuditBtn").classList.add("active");
+  el("tabChangesBtn").classList.remove("active");
+  el("auditPanel").classList.remove("hidden");
+  el("changesPanel").classList.add("hidden");
+  el("auditToolbar").classList.remove("hidden");
+  el("changesToolbar").classList.add("hidden");
+  await refreshAudit();
+};
+
+refreshSessions();
+</script>
+</body>
+</html>

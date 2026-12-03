@@ -66,6 +66,9 @@ def _format_tool_args(name: str, args: dict) -> str:
         return _truncate(summary, 80)
     if name == "run_check":
         return _truncate(str(args.get("command", "")), 80)
+    if name == "verify_changes":
+        tp = args.get("test_path")
+        return _truncate(str(tp), 80) if tp else "all pending changes"
     pairs = ", ".join(f"{k}={v}" for k, v in args.items())
     return _truncate(pairs, 80)
 
@@ -86,6 +89,13 @@ def _format_tool_badge(name: str, payload: dict) -> str:
             if code == 0:
                 return "[green]✓ exit 0[/]"
             return f"[yellow]! exit {code}[/]"
+    if name == "verify_changes":
+        if result.startswith("status: regressions") or result.startswith("status: timeout"):
+            return f"[red]! {escape(result.splitlines()[0].split(': ', 1)[-1])}[/]"
+        if result.startswith("status: could_not_verify") or result.startswith("status: no_changes"):
+            return f"[yellow]! {escape(result.splitlines()[0].split(': ', 1)[-1])}[/]"
+        if result.startswith("status: ok"):
+            return "[green]✓ verified[/]"
     return "[green]✓[/]"
 
 
@@ -160,8 +170,8 @@ class TerminalUI:
             )
         grid.add_row(
             "Commands",
-            "[cyan]/changes[/]  [cyan]/accept[/]  [cyan]/reject[/]  [cyan]/cost[/]  "
-            "[cyan]/sessions[/]  [cyan]/resume[/]  [cyan]/help[/]  [cyan]/end[/]",
+            "[cyan]/changes[/]  [cyan]/verify[/]  [cyan]/review[/]  [cyan]/accept[/]  [cyan]/reject[/]  "
+            "[cyan]/cost[/]  [cyan]/sessions[/]  [cyan]/resume[/]  [cyan]/help[/]  [cyan]/end[/]",
         )
         title = "[bold cyan]OpsPilot[/] [dim](resumed)[/]" if resumed else "[bold cyan]OpsPilot[/]"
         self.console.print(
@@ -186,6 +196,8 @@ class TerminalUI:
         table.add_column(style="bold cyan")
         table.add_column()
         table.add_row("/changes", "List proposed changes and view pending diffs")
+        table.add_row(escape("/verify [test_path]"), "Test pending changes against baseline pytest in a temp copy")
+        table.add_row(escape("/review [revise]"), "Run Layer A + Layer B review on pending changes (or revise once)")
         table.add_row(escape("/accept <ids...|all>"), "Apply pending proposed changes")
         table.add_row(escape("/reject <id> [reason]"), "Reject a pending change with an optional reason")
         table.add_row("/cost", "Show session spend and caps")
@@ -329,3 +341,140 @@ class TerminalUI:
                 "— run /changes or /accept all[/]"
             )
         self.console.print(footer)
+
+    def show_verification(self, report) -> None:
+        """Render a structured verification report panel."""
+        border_map = {
+            "ok": "green",
+            "regressions": "red",
+            "timeout": "red",
+            "could_not_verify": "yellow",
+            "no_changes": "dim",
+        }
+        border = border_map.get(report.status, "cyan")
+        title_map = {
+            "ok": "[bold green]Verification Passed[/]",
+            "regressions": "[bold red]Verification Failed (Regressions)[/]",
+            "timeout": "[bold red]Verification Timed Out[/]",
+            "could_not_verify": "[bold yellow]Could Not Verify[/]",
+            "no_changes": "[bold dim]Nothing to Verify[/]",
+        }
+        title = title_map.get(report.status, "[bold cyan]Verification[/]")
+
+        parts: list[str] = [escape(report.message)]
+        if report.tested_ids:
+            parts.append(f"[dim]Pending changes tested:[/] {escape(', '.join(report.tested_ids))}")
+        if report.apply_failures:
+            parts.append("\n[bold red]Apply failures in temp copy:[/]")
+            for cid, err in report.apply_failures.items():
+                parts.append(f"  [red]• {escape(cid)}: {escape(err)}[/]")
+
+        has_counts = any(
+            [
+                report.fixed,
+                report.newly_broken,
+                report.still_failing,
+                report.unchanged,
+                report.new_passed,
+                report.new_failed,
+            ]
+        )
+        if has_counts:
+            parts.append("")
+            parts.append(
+                f"  [green]Fixed:[/] {len(report.fixed)}   "
+                f"[red]Newly broken:[/] {len(report.newly_broken)}   "
+                f"[yellow]Still failing:[/] {len(report.still_failing)}   "
+                f"[dim]Unchanged:[/] {len(report.unchanged)}"
+            )
+            if report.new_passed or report.new_failed:
+                parts.append(
+                    f"  [green]New passed:[/] {len(report.new_passed)}   "
+                    f"[red]New failed:[/] {len(report.new_failed)}"
+                )
+
+        for label, style, items in (
+            ("Fixed", "green", report.fixed),
+            ("Newly broken", "red", report.newly_broken),
+            ("Still failing", "yellow", report.still_failing),
+            ("New passed", "green", report.new_passed),
+            ("New failed", "red", report.new_failed),
+        ):
+            if items:
+                parts.append(f"\n[bold {style}]{label}:[/]")
+                for tid in items[:20]:
+                    parts.append(f"  [{style}]•[/] {escape(tid)}")
+                if len(items) > 20:
+                    parts.append(f"  [dim]... and {len(items) - 20} more[/]")
+
+        if report.culprits:
+            parts.append("\n[bold red]Isolated culprit changes:[/]")
+            for cid, broken in report.culprits.items():
+                parts.append(f"  [red]• {escape(cid)}[/]: {escape(', '.join(broken))}")
+        if report.isolation_truncated:
+            parts.append("\n[dim]Only the first 5 pending changes were isolated individually.[/]")
+
+        self.console.print(
+            Panel(
+                "\n".join(parts),
+                title=title,
+                title_align="left",
+                border_style=border,
+            )
+        )
+
+    def show_review(self, report) -> None:
+        """Render Layer A deterministic facts separately from Layer B reviewer opinion."""
+        if not report.tested_ids:
+            self.console.print("[dim]No pending changes to review.[/]")
+            return
+
+        la = report.layer_a
+        fact_lines = [
+            f"[bold]Facts (Deterministic Checks — Layer A)[/]",
+            f"  Lines changed: {la.total_lines_changed}   Files: {escape(', '.join(la.files_touched))}",
+        ]
+        for cid, summary in la.diff_summaries.items():
+            fact_lines.append(f"  [dim]{escape(cid)}:[/] {escape(summary)}")
+        if la.findings:
+            for f in la.findings:
+                fact_lines.append(
+                    f"  [yellow]! [{escape(f.change_id)}] ({escape(f.check)})[/] {escape(f.message)}"
+                )
+        else:
+            fact_lines.append("  [green]✓ No deterministic rule flags[/]")
+
+        opinion_lines = ["", "[bold]Reviewer Opinion (Model Review — Layer B, advice only — you decide)[/]"]
+        border = "cyan"
+        lb = report.layer_b
+        if lb is None:
+            opinion_lines.append("  [dim]Model review was not run.[/]")
+        else:
+            verdict_styles = {"approve": "green", "caution": "yellow", "block": "red"}
+            vstyle = verdict_styles.get(lb.verdict, "yellow")
+            border = vstyle
+            opinion_lines.append(
+                f"  Verdict: [bold {vstyle}]{escape(lb.verdict.upper())}[/]  "
+                f"[dim](review cost {_fmt_usd(lb.cost_usd)})[/]"
+            )
+            if lb.error:
+                opinion_lines.append(f"  [yellow]! {escape(lb.error)}[/]")
+            if lb.risks:
+                sev_styles = {"high": "red", "medium": "yellow", "low": "dim"}
+                for r in lb.risks:
+                    sstyle = sev_styles.get(r.severity, "white")
+                    opinion_lines.append(
+                        f"  [{sstyle}]• [{escape(r.severity)}] [{escape(r.change_id)}] "
+                        f"({escape(r.category)})[/] {escape(r.explanation)}"
+                    )
+            elif not lb.error:
+                opinion_lines.append("  [green]✓ No risks flagged by model reviewer.[/]")
+
+        self.console.print(
+            Panel(
+                "\n".join(fact_lines + opinion_lines),
+                title="[bold cyan]Change Review[/]",
+                title_align="left",
+                border_style=border,
+            )
+        )

@@ -5,6 +5,8 @@ OpsPilot is a co-work style AI coding agent powered by the Google Gemini API (`g
 ## Key Features
 
 - **Staged change queue**: Every write (`propose_edit`, `propose_new_file`) is queued as a proposal (`c1`, `c2`, ...) with unified diff preview and stale-edit protection on `/accept`.
+- **Pre-accept verification (`/verify` / `verify_changes`)**: Tests pending proposals in a throwaway copy of the workspace against a baseline `pytest` run before you accept anything.
+- **Two-layer reviewer agent (`/review` / automatic turn-end review)**: Pairs free deterministic diff checks (Layer A facts) with an adversarial, tool-less Gemini reviewer returning structured JSON (Layer B opinion) so passing tests alone don't hide test weakening or unrelated edits.
 - **Workspace path jail & secret protection**: Blocks directory traversal, symlink escapes, sensitive files (`.env`, `.env.*`, `credentials*`, `*.pem`, `*.key`, `id_rsa`), and ignored directories (`.git`, `node_modules`, `__pycache__`, `.venv`). `.env.example` remains readable.
 - **Hardened check runner**: `run_check` runs without a shell (`shell=False`) and restricts commands to `pytest`, read-only `ruff check` (no `--fix`, `format`, or output flags), and read-only `git status` / `diff` / `log` / `show` (blocking `--output` flags and blocked-file targets such as `HEAD:.env`).
 - **Persistent sessions & resume**: Atomically persists conversation history (`messages.json` including binary `thought_signature` parts), proposals (`changes.json`), spend/notes/status (`meta.json`), JSONL audit logs (`audit.jsonl`), and deterministic end-of-session reports (`summary.md`).
@@ -89,6 +91,9 @@ opspilot sessions
 
 # Resume a previous session (workspace is loaded from meta.json)
 opspilot resume s_20261202_171525
+
+# Launch the local FastAPI Web UI (binds to 127.0.0.1 only)
+opspilot web --port 8000
 ```
 
 > **Tip:** When testing OpsPilot for the first time, point `--workspace` at a scratch copy of a project rather than an unbacked-up working tree.
@@ -101,6 +106,8 @@ Inside a running session, type plain language prompts to start an agent turn, or
 |---|---|
 | `<any text>` | Send a prompt and run an agent turn |
 | `/changes` | List all proposed changes and show unified diffs for `pending` items |
+| `/verify [test_path]` | Test pending changes in a throwaway workspace copy against baseline `pytest` |
+| `/review [revise]` | Run Layer A + Layer B review on pending changes (and optionally trigger 1 revision round) |
 | `/accept <ids...>` | Apply specific pending changes (e.g. `/accept c1 c2`) with stale checks |
 | `/accept all` | Apply all pending changes in order |
 | `/reject <id> [reason]` | Reject a pending change; the reason is sent to the model on the next turn |
@@ -138,7 +145,7 @@ Session ended. Summary written to .../opspilot/sessions/s_20261203_091500/summar
 
 ## Agent Tools & Safety Guardrails
 
-OpsPilot never gives the model raw shell or direct file-write access. All actions go through six JSON-schema-validated tools:
+OpsPilot never gives the model raw shell or direct file-write access. All actions go through seven JSON-schema-validated tools:
 
 | Tool | Purpose |
 |---|---|
@@ -148,6 +155,7 @@ OpsPilot never gives the model raw shell or direct file-write access. All action
 | `propose_edit` | Queue a single-occurrence `old_text` → `new_text` replacement (does not modify disk) |
 | `propose_new_file` | Queue a new file creation (does not create disk file) |
 | `run_check` | Run an allowlisted read-only check inside `session.workspace` |
+| `verify_changes` | Copy the workspace to a temp folder, run baseline `pytest`, apply pending proposals in the copy, and report `Fixed`, `Newly broken`, `Still failing`, and `Unchanged` tests |
 
 ### Built-in Protections
 
@@ -157,6 +165,44 @@ OpsPilot never gives the model raw shell or direct file-write access. All action
   - `pytest` (any args, `shell=False`)
   - `ruff check` only (rejects `ruff format`, bare `ruff`, `--fix`, `--fix=*`, `--fix-only`, `--unsafe-fixes`, `--add-noqa`, `--output-file*`, `-o`)
   - `git` limited to `status`, `diff`, `log`, `show` (rejects `--output` / `--output=*` and any target referencing blocked paths like `HEAD:.env`)
+
+### Verification & Security Limitations
+
+- **How `/verify` and `verify_changes` work**: Copies the workspace (up to `200 MB`) while skipping `.git`, `node_modules`, `.venv`, `__pycache__`, and blocked secret files (with `symlinks=True` so external symlinks are never dereferenced), runs a baseline `pytest --junitxml=...` pass, applies deep-copied pending proposals inside the copy, and diffs per-test movements (`Fixed`, `Newly broken`, `Still failing`, `Unchanged`). If combined changes introduce regressions, up to `5` individual changes are isolated to pinpoint the culprit.
+- **Not a full sandbox**: Although `pytest` runs inside a temporary copy with a `120s` timeout and an environment stripped of `KEY`, `TOKEN`, `SECRET`, and `PASSWORD` variables, it still runs on your host OS with host network and filesystem permissions. Treat untrusted code accordingly.
+- **Scope limits**: Currently supports Python + `pytest` only. Projects whose baseline tests require `.env`, a live database, or external network access will report `could_not_verify` rather than falsely claiming regressions.
+- **Roadmap**: Run verification checks inside an isolated Docker container with `--network none` and the workspace mounted read-only.
+
+---
+
+## Two-Agent Change Reviewer
+
+When pending changes exist at the end of a CLI turn (or when you run `/review`), OpsPilot runs an independent review in two clearly separated sections:
+
+1. **Layer A — Deterministic Checks (Facts, free)**:
+   - Counts total lines changed (`REVIEW_MAX_LINES_CHANGED = 200`).
+   - Detects deleted `def test_` functions, reduced `assert` counts, or added `skip`/`xfail` markers in test files.
+   - Flags edits to config, dependency, or lockfiles, or files not named in a file-specific task.
+   - Flags added `except:` / `except Exception:` handlers and `# noqa` suppressions.
+   - Compares the model's stated `reason` against a harness-generated factual summary of the real diff.
+2. **Layer B — Model Reviewer (Opinion, advice only)**:
+   - A separate, tool-less Gemini call (`"Find problems. Do not defend the change."`) receiving the original user task, clipped diffs (`REVIEW_MAX_DIFF_CHARS`), Layer A facts, and any verification report—all framed as untrusted data, not instructions.
+   - Uses Gemini structured JSON output (`verdict`: `approve` | `caution` | `block`, plus `risks`), capped at `REVIEW_MAX_OUTPUT_TOKENS` (`1,024`) and run at most once per turn.
+   - Pass `--auto-revise` (or run `/review revise`) to send `caution`/`block` concerns back to the executor for **one** revision round. The human always makes the final `/accept` or `/reject` decision.
+
+---
+
+## Local Web UI
+
+OpsPilot includes a single-page FastAPI + SSE Web UI (`opspilot/web/`) that reuses `run_turn` unchanged via the queue-backed `WebUI` adapter:
+
+```zsh
+opspilot web --port 8000
+# Open http://127.0.0.1:8000
+```
+
+- **Panels**: Chat & live tool activity timeline, colored diffs with verification badges and reviewer notes (`Accept` / `Reject` with reason), Turn & Session cost meters, and an `Audit` tab reading `audit.jsonl`.
+- **Web UI Security**: The server binds strictly to `127.0.0.1` with no authentication layer. **Do not** expose or deploy it publicly with your real `GEMINI_API_KEY` or real project paths.
 
 ---
 
