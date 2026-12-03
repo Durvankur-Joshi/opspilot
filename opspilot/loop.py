@@ -1,11 +1,11 @@
 """Core Gemini agent loop for the OpsPilot harness."""
 
 import json
+import os
 import re
 import subprocess
 import time
 from pathlib import Path
-from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
 import jsonschema
@@ -17,6 +17,7 @@ from .config import (
     SESSION_CAP_USD,
     THINKING_LEVEL,
     TURN_CAP_USD,
+    load_env,
 )
 from .reviewer import format_revision_feedback, review_pending_changes
 from .tools import DISPATCH, GEMINI_TOOLS, SCHEMA_BY_NAME, ToolError
@@ -55,8 +56,9 @@ def get_client() -> genai.Client:
     """Create the Gemini API client on first use (reads GEMINI_API_KEY / GOOGLE_API_KEY)."""
     global _client
     if _client is None:
-        load_dotenv(Path.cwd() / ".env")
-        load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+        load_env()
+        if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
+            raise RuntimeError("No API key found. Run opspilot init.")
         _client = genai.Client()
     return _client
 

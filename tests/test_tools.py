@@ -283,22 +283,34 @@ def test_run_check_rejects_git_output_flags_and_blocked_paths(session: Session, 
         run_check(session, command)
 
 
-def test_get_client_loads_dotenv_without_overriding_exported_env(tmp_path: Path, monkeypatch):
+def test_get_client_loads_env_file_ignores_cwd_and_respects_exported_env(tmp_path: Path, monkeypatch):
+    import opspilot.config as config_mod
     import opspilot.loop as loop_mod
 
-    env_file = tmp_path / ".env"
-    env_file.write_text("GEMINI_API_KEY=from_dotenv_file\n", encoding="utf-8")
+    home_dir = tmp_path / "opspilot_home"
+    home_dir.mkdir()
+    home_env = home_dir / ".env"
+    home_env.write_text("GEMINI_API_KEY=from_home_env\n", encoding="utf-8")
 
-    monkeypatch.chdir(tmp_path)
+    # Project cwd/.env must NOT be loaded by OpsPilot
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / ".env").write_text("GEMINI_API_KEY=from_project_cwd\n", encoding="utf-8")
+
+    monkeypatch.chdir(project_dir)
+    monkeypatch.setattr(config_mod, "HOME", home_dir)
+    monkeypatch.setattr(config_mod, "ENV_FILE", home_env)
     monkeypatch.setattr(loop_mod, "_client", None)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
 
     created = []
     with patch.object(loop_mod.genai, "Client", side_effect=lambda: created.append(os.environ.get("GEMINI_API_KEY")) or "client1"):
         c1 = loop_mod.get_client()
     assert c1 == "client1"
-    assert created == ["from_dotenv_file"]
+    assert created == ["from_home_env"]
 
+    # Exported shell env overrides ~/.opspilot/.env
     monkeypatch.setattr(loop_mod, "_client", None)
     monkeypatch.setenv("GEMINI_API_KEY", "already_exported")
     created.clear()
@@ -306,6 +318,14 @@ def test_get_client_loads_dotenv_without_overriding_exported_env(tmp_path: Path,
         c2 = loop_mod.get_client()
     assert c2 == "client2"
     assert created == ["already_exported"]
+
+    # Missing key altogether raises clear error pointing to `opspilot init`
+    home_env.unlink()
+    monkeypatch.setattr(loop_mod, "_client", None)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="No API key found\\. Run opspilot init\\."):
+        loop_mod.get_client()
 
 
 # ---------------------------------------------------------------------------

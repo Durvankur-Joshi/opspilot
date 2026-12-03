@@ -1,11 +1,13 @@
 """CLI entry point for the OpsPilot agent."""
 
 import argparse
+import getpass
 import inspect
 import json
+import os
 import time
 from pathlib import Path
-from dotenv import load_dotenv
+from . import __version__, config
 from .loop import run_turn
 from .reviewer import format_revision_feedback, review_pending_changes
 from .session import Session, list_sessions
@@ -63,19 +65,36 @@ def _call_run_turn(
     return run_turn(session, user_text, ui=ui)
 
 
+def cmd_init() -> None:
+    """Prompt for a Gemini API key and save it to ~/.opspilot/.env with 0600 permissions."""
+    key = getpass.getpass("Paste your Gemini API key (hidden): ").strip()
+    if not key:
+        raise SystemExit("No key entered.")
+    config.HOME.mkdir(parents=True, exist_ok=True)
+    config.ENV_FILE.write_text(f"GEMINI_API_KEY={key}\n", encoding="utf-8")
+    try:
+        os.chmod(config.ENV_FILE, 0o600)
+    except OSError:
+        pass
+    print(f"Saved to {config.ENV_FILE}")
+
+
 def main() -> None:
     """Run the interactive OpsPilot CLI session."""
-    load_dotenv(Path.cwd() / ".env")
-    load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+    config.load_env()
     parser = argparse.ArgumentParser(prog="opspilot", description="OpsPilot agent CLI")
     parser.add_argument(
         "action",
         nargs="?",
-        choices=["start", "resume", "sessions", "web"],
+        choices=["start", "resume", "sessions", "web", "init"],
         default="start",
     )
     parser.add_argument("session_id", nargs="?", default=None, help="Session ID to resume")
-    parser.add_argument("--workspace", default=None, help="Path to target workspace (required for start)")
+    parser.add_argument(
+        "--workspace",
+        default=None,
+        help="Path to target workspace (defaults to current folder)",
+    )
     parser.add_argument("--title", default="", help="Optional session title")
     parser.add_argument("--port", type=int, default=8000, help="Port for local Web UI (web action)")
     parser.add_argument(
@@ -83,10 +102,18 @@ def main() -> None:
         action="store_true",
         help="Send caution/block review verdicts back to the executor for one revision round",
     )
+    parser.add_argument("--version", action="version", version=f"opspilot {__version__}")
     ns = parser.parse_args()
 
     ui = TerminalUI()
-    if ns.action == "web":
+    if ns.action == "init":
+        if ns.session_id is not None:
+            parser.error(f"unexpected argument for 'init': {ns.session_id}")
+        if ns.workspace is not None:
+            parser.error("--workspace is not used with 'init'")
+        cmd_init()
+        return
+    elif ns.action == "web":
         if ns.session_id is not None:
             parser.error(f"unexpected argument for 'web': {ns.session_id}")
         if ns.workspace is not None:
@@ -115,9 +142,7 @@ def main() -> None:
     else:
         if ns.session_id is not None:
             parser.error(f"unexpected argument for 'start': {ns.session_id}")
-        if not ns.workspace:
-            parser.error("--workspace is required for 'start'")
-        ws = Path(ns.workspace).resolve()
+        ws = Path(ns.workspace or ".").resolve()
         if not ws.is_dir():
             ui.show_error(f"workspace not found or not a folder: {ws}")
             raise SystemExit(1)

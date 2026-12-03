@@ -4,19 +4,38 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opspilot"
-version = "0.1.0"
+dynamic = ["version"]
+description = "A safety-first AI coding agent: it proposes, proves, and waits for your approval."
+readme = "README.md"
 requires-python = ">=3.11"
-dependencies = [
-    "fastapi>=0.115",
-    "google-genai>=1.0",
-    "jsonschema>=4",
-    "python-dotenv>=1",
-    "rich>=13",
-    "uvicorn>=0.30",
+license = { text = "MIT" }
+authors = [{ name = "Durvankur-Joshi" }]
+keywords = ["ai", "agent", "gemini", "cli", "code-review"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "License :: OSI Approved :: MIT License",
+  "Environment :: Console",
 ]
+dependencies = [
+  "google-genai>=1.0",
+  "jsonschema>=4",
+  "rich>=13",
+  "python-dotenv>=1",
+  "fastapi>=0.110",
+  "uvicorn>=0.29",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "httpx>=0.27", "build", "twine"]
+
+[project.urls]
+Homepage = "https://github.com/Durvankur-Joshi/opspilot"
 
 [project.scripts]
 opspilot = "opspilot.__main__:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "opspilot.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["opspilot*"]

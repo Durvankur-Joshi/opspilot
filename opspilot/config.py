@@ -1,6 +1,8 @@
 """Configuration constants for the OpsPilot agent."""
 
+import os
 from pathlib import Path
+from dotenv import load_dotenv
 
 MODEL = "gemini-3.5-flash-lite"
 THINKING_LEVEL = "MEDIUM"   
@@ -16,7 +18,14 @@ DEFAULT_READ_LIMIT = 200
 PRICE_IN, PRICE_OUT = 1.50, 7.50
 PRICE_CACHE_READ = 0.075       # implicit context caching: 95% discount on Gemini 4
 
-SESSIONS_DIR = Path(__file__).resolve().parent / "sessions"
+HOME = Path(os.environ.get("OPSPILOT_HOME", Path.home() / ".opspilot"))
+SESSIONS_DIR = HOME / "sessions"
+ENV_FILE = HOME / ".env"
+
+
+def load_env() -> None:
+    """Load ~/.opspilot/.env without overriding already-set environment variables."""
+    load_dotenv(ENV_FILE)
 
 BLOCKED_NAMES = {".env", "credentials.json", "id_rsa"}
 BLOCKED_SUFFIXES = {".pem", ".key"}

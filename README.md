@@ -57,21 +57,16 @@ pip install -e /path/to/opspilot
 
 Once installed, `opspilot` can be run from any project directory.
 
-### 3. Configure your API key
+### 3. Configure your API key (first-run setup)
 
-Copy `.env.example` to `.env` and add your Gemini API key:
+Run `opspilot init` once to store your key securely in `~/.opspilot/.env` (with `0600` file permissions):
 
 ```zsh
-cp .env.example .env
-# Edit .env:
-# GEMINI_API_KEY=your-google-ai-studio-api-key
+opspilot init
+# Paste your Gemini API key (hidden):
 ```
 
-OpsPilot automatically calls `load_dotenv` (with `override=False`) on:
-1. `<current working directory>/.env`
-2. `<opspilot repo root>/.env`
-
-Any `GEMINI_API_KEY` or `GOOGLE_API_KEY` already exported in your shell takes precedence over `.env`.
+OpsPilot only loads `~/.opspilot/.env` (or `$OPSPILOT_HOME/.env` when `OPSPILOT_HOME` is set) via `load_env()`—it **never** reads `.env` files inside the target project's working directory, so project secrets stay isolated. Any `GEMINI_API_KEY` or `GOOGLE_API_KEY` already exported in your shell takes precedence.
 
 ---
 
@@ -82,9 +77,15 @@ Any `GEMINI_API_KEY` or `GOOGLE_API_KEY` already exported in your shell takes pr
 Both `opspilot ...` (when installed via `pip install`) and `python -m opspilot ...` support the same interface:
 
 ```zsh
-# Start a new session on a workspace (`start` is the default action)
+# First-time setup (saves GEMINI_API_KEY to ~/.opspilot/.env)
+opspilot init
+
+# Start a new session in the current directory (`--workspace` defaults to `.`)
+opspilot
 opspilot start --workspace /path/to/project --title "Fix date parser"
-opspilot --workspace /path/to/project
+
+# Show installed version
+opspilot --version
 
 # List saved sessions (newest first)
 opspilot sessions
@@ -208,7 +209,7 @@ opspilot web --port 8000
 
 ## Session Persistence & Recovery
 
-Each session stores its artifacts in `SESSIONS_DIR / <session_id>/` (default: `opspilot/sessions/<session_id>/`):
+Each session stores its artifacts in `SESSIONS_DIR / <session_id>/` (default: `~/.opspilot/sessions/<session_id>/`, overridable via `OPSPILOT_HOME`):
 
 | File | Contents |
 |---|---|
@@ -237,7 +238,7 @@ All constants live in [`opspilot/config.py`](opspilot/config.py):
 | `MAX_TOOL_RESULT_CHARS` | `8_000` | Character limit before `clip()` truncates a tool result |
 | `DEFAULT_READ_LIMIT` | `200` | Default line count for `read_file` |
 | `PRICE_IN` / `PRICE_OUT` / `PRICE_CACHE_READ` | `1.50` / `7.50` / `0.075` | USD per 1M tokens used by `cost_of()` (update these to match your selected `MODEL`) |
-| `SESSIONS_DIR` | `opspilot/sessions` | Directory where session folders are stored |
+| `SESSIONS_DIR` | `~/.opspilot/sessions` | Directory where session folders are stored (`$OPSPILOT_HOME/sessions`) |
 
 ---
 

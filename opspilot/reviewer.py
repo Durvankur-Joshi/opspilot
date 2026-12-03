@@ -3,10 +3,10 @@
 from dataclasses import dataclass, field
 import difflib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import time
-from dotenv import load_dotenv
 from google import genai
 from google.genai import errors, types
 from .budget import cost_of
@@ -16,6 +16,7 @@ from .config import (
     REVIEW_MAX_LINES_CHANGED,
     REVIEW_MAX_OUTPUT_TOKENS,
     SESSION_CAP_USD,
+    load_env,
 )
 from .session import Change, Session
 from .tools.changes import diff_of
@@ -478,8 +479,9 @@ def run_model_review(
         )
 
     if client is None:
-        load_dotenv(Path.cwd() / ".env")
-        load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+        load_env()
+        if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
+            raise RuntimeError("No API key found. Run opspilot init.")
         client = genai.Client()
 
     payload = _build_reviewer_payload(pending, user_task, layer_a, verification_text)

@@ -11,7 +11,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 import uvicorn
-from ..config import SESSION_CAP_USD, TURN_CAP_USD
+from ..config import SESSION_CAP_USD, TURN_CAP_USD, load_env
 from .. import loop as loop_mod
 from ..reviewer import ReviewReport, review_pending_changes
 from ..session import Session, list_sessions
@@ -19,7 +19,7 @@ from ..tools import ToolError, apply_change, diff_of, reject_change, run_verific
 from ..tools.verify import VerificationReport
 from ..ui import _format_tool_args
 
-_INDEX_HTML = Path(__file__).with_name("index.html")
+_INDEX_HTML = Path(__file__).parent / "index.html"
 
 
 def _serialize_review(report: ReviewReport | None) -> dict[str, Any] | None:
@@ -595,4 +595,5 @@ app = create_app()
 
 def run_server(port: int = 8000) -> None:
     """Start the local OpsPilot Web UI server bound strictly to 127.0.0.1."""
+    load_env()
     uvicorn.run(app, host="127.0.0.1", port=port)
